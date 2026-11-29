@@ -503,7 +503,8 @@ class SelAccessibilityService : AccessibilityService() {
                     selectionBounds = lastSelectionBounds?.takeIf { now() - lastSelectionBoundsMs < 2600L },
                     toolbarBounds = toolbar.bounds,
                     viewport = snap.viewport,
-                    density = selectionResolver.density
+                    density = selectionResolver.density,
+                    selectionHandles = snap.selectionHandles
                 )
                 overlayController.syncPositionToAnchor(anchor, snap.viewport)
                 val liveGeomSig = "${toolbar.signature}|${snap.selectionHandlesSig}"
@@ -944,7 +945,8 @@ class SelAccessibilityService : AccessibilityService() {
             selectionBounds = freshBounds,
             toolbarBounds = snap.toolbar?.bounds,
             viewport = snap.viewport,
-            density = selectionResolver.density
+            density = selectionResolver.density,
+            selectionHandles = snap.selectionHandles
         )
 
         val hiddenIds = PrefsStore.getHiddenToolIds(this)

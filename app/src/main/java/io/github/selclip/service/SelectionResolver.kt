@@ -577,7 +577,7 @@ class SelectionResolver(
     ): ResolvedSelection? {
         // Fast O(1) check on focused input first (browser address bar, <input>, <textarea>)
         findFocusedNode()?.let { focused ->
-            extractFromNode(focused, resolveCharBounds = toolbarBounds == null)?.let { return it }
+            extractFromNode(focused, resolveCharBounds = true)?.let { return it }
         }
 
         val (_, realH) = readRealScreenSize()
@@ -971,20 +971,20 @@ class SelectionResolver(
 
             if (isBrowserSurfaceNode(node)) {
                 runCatching { node.refresh() }
-                extractExtendedSelection(node, resolveCharBounds = toolbarBounds == null)?.let { return it }
+                extractExtendedSelection(node, resolveCharBounds = true)?.let { return it }
             } else if (cur.depth <= 14 && getSelectionMethod != null) {
                 val hasSelExtra = runCatching {
                     node.extras?.keySet()?.any { it.contains("SELECTION", ignoreCase = true) } == true
                 }.getOrDefault(false)
                 if (hasSelExtra) {
-                    extractExtendedSelection(node, resolveCharBounds = toolbarBounds == null)?.let { return it }
+                    extractExtendedSelection(node, resolveCharBounds = true)?.let { return it }
                 }
             }
 
             // Check virtual nodes even if isVisibleToUser is false when explicit selection indices exist
             if (node.isVisibleToUser || (node.textSelectionStart >= 0 && node.textSelectionStart != node.textSelectionEnd)) {
-                // Skip expensive refreshWithExtraData char-bounds IPC when we're already docking to toolbarBounds!
-                val hit = extractFromNode(node, resolveCharBounds = toolbarBounds == null)
+                // Resolve exact character bounds on the single matched selection node so PopupPositioner never overlaps text!
+                val hit = extractFromNode(node, resolveCharBounds = true)
                 if (hit != null) {
                     hits.add(hit)
                     // Single non-browser selection returns immediately; browser might span 2-3 inline spans
