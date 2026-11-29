@@ -12,8 +12,14 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.github.selclip.core.Box
+import io.github.selclip.core.CharBox
+import io.github.selclip.core.DetectionGeometry
+import io.github.selclip.core.HandleTips
 import io.github.selclip.core.SelectionFilter
+import io.github.selclip.core.SliceMode
+import io.github.selclip.core.TextNodeCandidate
 import io.github.selclip.core.Viewport
+import io.github.selclip.core.WindowRole
 import java.lang.reflect.Method
 import java.util.ArrayDeque
 import java.util.PriorityQueue
@@ -76,8 +82,22 @@ class SelectionResolver(
     private val fullScreenToolbarIdHints = listOf(
         "android:id/copy",
         "android:id/cut",
+        "android:id/selectAll",
+        "android:id/shareText",
         "android:id/floating_toolbar_menu_item_text",
         "android:id/action_mode_close_button"
+    )
+
+    private data class FloatingScanResult(
+        val hit: ToolbarHit?,
+        val clickableButtons: List<Box>
+    )
+
+    private data class IconBarCandidate(
+        val pkg: String,
+        val windowId: Int,
+        val bounds: Box,
+        val buttons: List<Box>
     )
 
     // Cached reflection handles for Android 16.1+ AccessibilityNodeInfo.getSelection()
@@ -170,16 +190,10 @@ class SelectionResolver(
                     else -> {
                         val wr = Rect()
                         w.getBoundsInScreen(wr)
-                        val isFullWidth = wr.width() >= (realW * 0.96f).toInt()
-                        val isStatusBar = isFullWidth && wr.top <= dp(8) && wr.height() <= dp(72)
-                        val isNavBar = isFullWidth && wr.bottom >= realH - dp(8) && wr.height() <= dp(96)
-                        if (isStatusBar || isNavBar) continue
-
-                        val isFloating = wr.height() in dp(24)..dp(180) && wr.width() < (realW * 0.97f).toInt()
-                        if (isFloating) {
-                            floatingCandidates.add(w to wr)
-                        } else if (w.isActive || w.isFocused) {
-                            activeFullCandidates.add(w)
+                        when (DetectionGeometry.classifyWindow(wr.toBox(), realW, realH, density)) {
+                            WindowRole.SYSTEM_BAR -> continue
+                            WindowRole.FLOATING_CANDIDATE -> floatingCandidates.add(w to wr)
+                            WindowRole.FULL_OR_LARGE -> if (w.isActive || w.isFocused) activeFullCandidates.add(w)
                         }
                     }
                 }
@@ -187,12 +201,15 @@ class SelectionResolver(
 
             val viewport = Viewport(realW, realH, topInset, bottomInset, imeTop)
             val visBottom = viewport.visibleBottom
-            val scannedWindowIds = HashSet<Int>(4)
+            val scannedWindowIds = HashSet<Int>(6)
 
-            // Pass 1: Floating PopupWindows first (highest layer first) — single fast BFS (~1ms)!
+            // Pass 1: Floating PopupWindows (highest layer first) — scan ALL floating windows so
+            // BOTH toolbar AND teardrop selection handles are collected together (fixes every
+            // Jetpack Compose app that renders a toolbar alongside 2 handles!).
             floatingCandidates.sortByDescending { it.first.layer }
             var nonSystemFloatingCount = 0
             val handlesByPkg = LinkedHashMap<String, MutableList<Box>>()
+            val iconBarCandidates = mutableListOf<IconBarCandidate>()
             for ((w, wr) in floatingCandidates) {
                 val root = runCatching { w.root }.getOrNull() ?: continue
                 val pkg = root.packageName?.toString().orEmpty()
@@ -202,23 +219,64 @@ class SelectionResolver(
                 ) continue
                 scannedWindowIds.add(w.id)
 
-                val hit = detectToolbarInFloatingWindow(root, w.id, wr, realW, realH, topInset, visBottom)
-                if (hit != null) {
-                    detectedToolbar = hit
-                    break
-                } else {
-                    if (isSelectionHandleWindow(root, wr)) {
-                        if (pkg.isNotEmpty() && wr.width() >= dp(14) && wr.height() >= dp(14)) {
-                            handlesByPkg.getOrPut(pkg) { mutableListOf() }.add(wr.toBox())
-                        }
-                    } else {
-                        nonSystemFloatingCount++
+                if (detectedToolbar != null) {
+                    if (isSelectionHandleWindow(root, wr) && pkg.isNotEmpty() && wr.width() >= dp(14) && wr.height() >= dp(14)) {
+                        handlesByPkg.getOrPut(pkg) { mutableListOf() }.add(wr.toBox())
                     }
-                    DiagLog.d { "FLOAT_NO_TB pkg=$pkg winId=${w.id} rect=$wr nodes=${summarizeShortNodes(root)}" }
+                    continue
+                }
+
+                val scan = detectToolbarInFloatingWindow(root, w.id, wr, realW, realH, topInset, visBottom)
+                if (scan.hit != null) {
+                    detectedToolbar = scan.hit
+                } else if (isSelectionHandleWindow(root, wr)) {
+                    if (pkg.isNotEmpty() && wr.width() >= dp(14) && wr.height() >= dp(14)) {
+                        handlesByPkg.getOrPut(pkg) { mutableListOf() }.add(wr.toBox())
+                    }
+                } else {
+                    if (pkg.isNotEmpty() && scan.clickableButtons.size >= 2) {
+                        iconBarCandidates.add(IconBarCandidate(pkg, w.id, wr.toBox(), scan.clickableButtons))
+                    }
+                    nonSystemFloatingCount++
+                    DiagLog.d { "FLOAT_NO_TB pkg=$pkg winId=${w.id} rect=$wr btns=${scan.clickableButtons.size} nodes=${summarizeShortNodes(root)}" }
                 }
             }
 
-            // Pass 2: Rare legacy CAB / in-app toolbar inside active full-screen window (viewId-only, ZERO full-DOM text scan!)
+            // Detect Jetpack Compose SelectionContainer / custom-toolbar teardrop handle pairs (>= 2 handles in same app)
+            val handleEntry = handlesByPkg.entries.firstOrNull { it.value.size >= 2 }
+            val handles = handleEntry?.value?.let { DetectionGeometry.sortHandlesReadingOrder(it, density) }
+                ?: emptyList()
+            val handlePkg = handleEntry?.key.orEmpty()
+            val handleSig = if (handles.size >= 2) {
+                DetectionGeometry.computeHandleSignature(handlePkg, handles, density)
+            } else {
+                ""
+            }
+
+            // Icon-only / non-English floating toolbar promotion ONLY when 2+ selection handles
+            // from the same package are simultaneously visible on screen (zero false positives!).
+            if (detectedToolbar == null && handles.size >= 2) {
+                for (cand in iconBarCandidates) {
+                    if (cand.pkg != handlePkg) continue
+                    val matchedBox = DetectionGeometry.matchIconOnlyToolbar(
+                        clickableButtons = cand.buttons,
+                        windowBounds = cand.bounds,
+                        handles = handles,
+                        screenW = realW,
+                        density = density
+                    )
+                    if (matchedBox != null) {
+                        val q = dp(18).coerceAtLeast(24)
+                        val sig = "${matchedBox.left / q}_${matchedBox.top / q}_${matchedBox.right / q}_${matchedBox.bottom / q}"
+                        detectedToolbar = ToolbarHit(matchedBox, cand.windowId, sig, copyButtonNode = null)
+                        nonSystemFloatingCount = (nonSystemFloatingCount - 1).coerceAtLeast(0)
+                        DiagLog.d { "ICON_TB_HIT pkg=${cand.pkg} box=$matchedBox btns=${cand.buttons.size}" }
+                        break
+                    }
+                }
+            }
+
+            // Pass 2: Legacy / AppCompat CAB inside active full-screen window (viewId-only, ZERO full-DOM text scan!)
             if (detectedToolbar == null) {
                 for (w in activeFullCandidates) {
                     if (!scannedWindowIds.add(w.id)) continue
@@ -229,7 +287,7 @@ class SelectionResolver(
                         pkg.contains("systemui", ignoreCase = true)
                     ) continue
 
-                    val hit = detectToolbarByViewIdsOnly(root, w.id, realH, visBottom)
+                    val hit = detectToolbarByViewIdsOnly(root, pkg, w.id, realH, visBottom)
                     if (hit != null) {
                         detectedToolbar = hit
                         break
@@ -248,19 +306,6 @@ class SelectionResolver(
             // signals the user's finger is still held down selecting text — wait for finger-up!
             val hasMagnifier = detectedToolbar == null && nonSystemFloatingCount > 0
 
-            // Detect Jetpack Compose SelectionContainer / custom-toolbar teardrop handle pairs (>= 2 handles in same app)
-            val handleEntry = handlesByPkg.entries.firstOrNull { it.value.size >= 2 }
-            val handles = handleEntry?.value?.sortedWith(compareBy<Box> { it.top / dp(16).coerceAtLeast(1) }.thenBy { it.left })
-                ?: emptyList()
-            val handlePkg = handleEntry?.key.orEmpty()
-            val handleSig = if (handles.size >= 2) {
-                val q = dp(12).coerceAtLeast(16)
-                val first = handles.first()
-                val last = handles.last()
-                "h_${handlePkg}_${first.left / q}_${first.top / q}_${last.left / q}_${last.top / q}"
-            } else {
-                ""
-            }
             return ScreenSnapshot(
                 viewport = viewport,
                 toolbar = effectiveToolbar,
@@ -298,15 +343,16 @@ class SelectionResolver(
         realH: Int,
         @Suppress("UNUSED_PARAMETER") topInset: Int,
         visBottom: Int
-    ): ToolbarHit? {
-        val matchedButtons = mutableListOf<Rect>()
+    ): FloatingScanResult {
+        val matchedButtons = mutableListOf<Box>()
+        val clickableButtons = mutableListOf<Box>()
         var copyBtn: AccessibilityNodeInfo? = null
 
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
         var visited = 0
 
-        while (queue.isNotEmpty() && visited < 40) {
+        while (queue.isNotEmpty() && visited < 48) {
             val (node, depth) = queue.removeFirst()
             visited++
             if (node.isVisibleToUser) {
@@ -325,10 +371,16 @@ class SelectionResolver(
                     val r = Rect()
                     target.getBoundsInScreen(r)
                     if (isPlausibleButton(r, realH, visBottom)) {
-                        matchedButtons.add(r)
+                        matchedButtons.add(r.toBox())
                         if (copyBtn == null && (idRes.endsWith("/copy") || labelLower == "copy")) {
                             copyBtn = target
                         }
+                    }
+                } else if (hasClickAction(node)) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (isPlausibleButton(r, realH, visBottom)) {
+                        clickableButtons.add(r.toBox())
                     }
                 }
             }
@@ -343,43 +395,55 @@ class SelectionResolver(
 
         // STRICT verification: require at least ONE genuine selection toolbar button ID or keyword
         // (Copy/Cut/Select all/Share/Web search/Translate/Sel) so unrelated floating tooltips or
-        // browser popups NEVER false-trigger Sel!
-        if (matchedButtons.isEmpty()) return null
+        // browser popups NEVER false-trigger Sel! (Icon-only bars are promoted ONLY when 2 handles exist.)
+        if (matchedButtons.isEmpty()) return FloatingScanResult(null, clickableButtons)
 
-        val finalBounds = if (windowRect.height() in dp(28)..dp(120) &&
-            windowRect.width() in dp(80)..(realW * 0.96f).toInt()
+        val finalBounds = if (windowRect.height() in dp(28)..dp(148) &&
+            windowRect.width() in dp(72)..(realW * 0.99f).toInt()
         ) {
-            windowRect
+            windowRect.toBox()
         } else {
-            unionToolbarRow(matchedButtons) ?: return null
+            DetectionGeometry.unionToolbarButtons(matchedButtons, density)
+                ?: return FloatingScanResult(null, clickableButtons)
         }
 
         val q = dp(18).coerceAtLeast(24)
         val sig = "${finalBounds.left / q}_${finalBounds.top / q}_${finalBounds.right / q}_${finalBounds.bottom / q}"
-        return ToolbarHit(finalBounds.toBox(), windowId, sig, copyBtn)
+        return FloatingScanResult(ToolbarHit(finalBounds, windowId, sig, copyBtn), clickableButtons)
     }
 
     /**
-     * Lightweight view-ID-only check for non-floating full-screen windows (e.g. legacy top CAB bar).
+     * Lightweight view-ID-only check for non-floating full-screen windows (e.g. legacy / AppCompat CAB bar).
      * Never calls findAccessibilityNodeInfosByText() on full webpages so target apps never lag!
      */
     private fun detectToolbarByViewIdsOnly(
         root: AccessibilityNodeInfo,
+        pkg: String,
         windowId: Int,
         realH: Int,
         visBottom: Int
     ): ToolbarHit? {
-        val buttons = mutableListOf<Rect>()
+        val buttons = mutableListOf<Box>()
         var copyBtn: AccessibilityNodeInfo? = null
 
-        for (idName in fullScreenToolbarIdHints) {
+        val idCandidates = buildList {
+            addAll(fullScreenToolbarIdHints)
+            if (pkg.isNotEmpty() && pkg != "android") {
+                add("$pkg:id/action_mode_close_button")
+                add("$pkg:id/action_context_bar")
+            }
+        }
+
+        for (idName in idCandidates) {
             val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(idName) }.getOrNull() ?: continue
             for (n in nodes) {
                 if (!n.isVisibleToUser) continue
                 val r = Rect()
                 n.getBoundsInScreen(r)
-                if (isPlausibleButton(r, realH, visBottom)) {
-                    buttons.add(r)
+                if (isPlausibleButton(r, realH, visBottom) ||
+                    (idName.endsWith("/action_context_bar") && r.height() in dp(32)..dp(96) && r.top >= dp(12))
+                ) {
+                    buttons.add(r.toBox())
                     if (copyBtn == null && (idName.endsWith("/copy") || isCopyLabel(n))) {
                         copyBtn = clickableAncestor(n) ?: n
                     }
@@ -389,19 +453,10 @@ class SelectionResolver(
         }
 
         if (buttons.isEmpty()) return null
-        val finalBounds = unionToolbarRow(buttons) ?: return null
+        val finalBounds = DetectionGeometry.unionToolbarButtons(buttons, density) ?: return null
         val q = dp(18).coerceAtLeast(24)
         val sig = "${finalBounds.left / q}_${finalBounds.top / q}_${finalBounds.right / q}_${finalBounds.bottom / q}"
-        return ToolbarHit(finalBounds.toBox(), windowId, sig, copyBtn)
-    }
-
-    private fun unionToolbarRow(buttons: List<Rect>): Rect? {
-        val anchor = buttons.first()
-        val union = Rect(anchor)
-        for (other in buttons) {
-            if (abs(other.centerY() - anchor.centerY()) <= dp(24)) union.union(other)
-        }
-        return if (union.height() > dp(112)) null else union
+        return ToolbarHit(finalBounds, windowId, sig, copyBtn)
     }
 
     private fun isCopyLabel(node: AccessibilityNodeInfo): Boolean {
@@ -574,37 +629,20 @@ class SelectionResolver(
     }
 
     /**
-     * Resolves highlighted text inside Jetpack Compose `SelectionContainer` apps (e.g. ClearSMS)
-     * that draw two teardrop handle `Popup` windows directly beneath a read-only Text node without
-     * populating `AccessibilityNodeInfo.textSelectionStart..End`!
+     * Resolves highlighted text inside Jetpack Compose `SelectionContainer` apps (e.g. ClearSMS,
+     * Bluesky, Material 3 Compose apps) that draw two teardrop handle `Popup` windows directly
+     * beneath read-only Text nodes without populating `AccessibilityNodeInfo.textSelectionStart..End`!
      *
-     * Maps the two handle tip coordinates onto the overlapping leaf text node(s), uses Android's
-     * `EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY` to slice the exact highlighted range when available,
-     * and falls back cleanly to the matched message text (which lets Smart OTP / Currency / Links work!).
+     * Supports:
+     * - Single-node selections with chunked `EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY` slicing up to
+     *   2,400 chars (accurate even near the bottom of long messages/articles).
+     * - Multi-paragraph / multi-node selections spanning adjacent Compose Text leaves.
      */
     fun findSelectionFromHandles(
         handles: List<Box>,
         expectedPackage: String = ""
     ): ResolvedSelection? {
-        if (handles.size < 2) return null
-        val startHandle = handles.first()
-        val endHandle = handles.last()
-        // Require the two handles to be visually distinct
-        if (abs(startHandle.centerX - endHandle.centerX) < dp(6) &&
-            abs(startHandle.centerY - endHandle.centerY) < dp(6)
-        ) return null
-
-        // Teardrop tips sit at the TOP of each handle window:
-        // start handle leans left (tip near right edge), end handle leans right (tip near left edge)
-        val startTipX = startHandle.right
-        val startTipY = startHandle.top - dp(6)
-        val endTipX = endHandle.left
-        val endTipY = endHandle.top - dp(6)
-
-        val minHandleX = minOf(startTipX, endTipX, startHandle.left, endHandle.left)
-        val maxHandleX = maxOf(startTipX, endTipX, startHandle.right, endHandle.right)
-        val minTipY = minOf(startTipY, endTipY)
-        val maxTipY = maxOf(startTipY, endTipY)
+        val tips = DetectionGeometry.computeHandleTips(handles, density) ?: return null
 
         val (_, realH) = readRealScreenSize()
         val roots = collectAppScanRoots(preferredRoot = null, toolbarWindowId = -1, realH = realH)
@@ -614,7 +652,8 @@ class SelectionResolver(
 
         val tolY = dp(42)
         val tolX = dp(32)
-        val matched = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+        val matchedNodes = mutableListOf<AccessibilityNodeInfo>()
+        val matchedCandidates = mutableListOf<TextNodeCandidate>()
         val tmpRect = Rect()
 
         for (root in roots) {
@@ -622,118 +661,177 @@ class SelectionResolver(
             val q = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
             q.add(root to 0)
             var visited = 0
-            while (q.isNotEmpty() && visited < 420) {
+            while (q.isNotEmpty() && visited < 460) {
                 val (node, depth) = q.removeFirst()
                 visited++
                 node.getBoundsInScreen(tmpRect)
                 val hasBounds = tmpRect.width() > 0 && tmpRect.height() > 0
-                if (hasBounds && (tmpRect.bottom < minTipY - dp(260) || tmpRect.top > maxTipY + tolY)) {
+                if (hasBounds && (tmpRect.bottom < tips.minTipY - dp(260) || tmpRect.top > tips.maxTipY + tolY)) {
                     continue
                 }
 
-                val txt = node.text?.toString()?.trim().orEmpty()
+                val txt = readNodeCandidateText(node)
                 if (txt.isNotEmpty() && !node.isPassword && node.isVisibleToUser && hasBounds) {
-                    val verticalHit = tmpRect.bottom >= (minTipY - tolY) && tmpRect.top <= (maxTipY + tolY)
-                    val horizontalHit = tmpRect.right >= (minHandleX - tolX) && tmpRect.left <= (maxHandleX + tolX)
-                    // Exclude tiny 1-line UI chrome headers far above the handles
-                    val closeToHandle = (minTipY in (tmpRect.top - dp(12))..(tmpRect.bottom + tolY)) ||
-                        (maxTipY in (tmpRect.top - dp(12))..(tmpRect.bottom + tolY)) ||
-                        (tmpRect.top in minTipY..maxTipY)
-                    if (verticalHit && horizontalHit && closeToHandle && tmpRect.height() <= (realH * 0.55f).toInt()) {
-                        matched.add(node to Rect(tmpRect))
+                    val verticalHit = tmpRect.bottom >= (tips.minTipY - tolY) && tmpRect.top <= (tips.maxTipY + tolY)
+                    val horizontalHit = tmpRect.right >= (tips.minHandleX - tolX) && tmpRect.left <= (tips.maxHandleX + tolX)
+                    val closeToHandle = (tips.minTipY in (tmpRect.top - dp(12))..(tmpRect.bottom + tolY)) ||
+                        (tips.maxTipY in (tmpRect.top - dp(12))..(tmpRect.bottom + tolY)) ||
+                        (tmpRect.top in tips.minTipY..tips.maxTipY)
+                    if (verticalHit && horizontalHit && closeToHandle && tmpRect.height() <= (realH * 0.65f).toInt()) {
+                        val idx = matchedNodes.size
+                        matchedNodes.add(node)
+                        matchedCandidates.add(TextNodeCandidate(idx, txt, tmpRect.toBox()))
                     }
                 }
 
-                if (depth < 24) {
+                if (depth < 26) {
                     val c = minOf(node.childCount, 80)
                     for (i in 0 until c) {
                         runCatching { node.getChild(i) }.getOrNull()?.let { q.add(it to depth + 1) }
                     }
                 }
             }
-            if (matched.isNotEmpty()) break
+            if (matchedCandidates.isNotEmpty()) break
         }
 
-        if (matched.isEmpty()) return null
+        if (matchedCandidates.isEmpty()) return null
 
-        // Pick the closest / most specific leaf text node(s) touching the handles
-        val sorted = matched.sortedWith(
-            compareBy<Pair<AccessibilityNodeInfo, Rect>> { (_, r) ->
-                val dyStart = when {
-                    startTipY in r.top..r.bottom -> 0
-                    else -> minOf(abs(r.top - startTipY), abs(r.bottom - startTipY))
+        val selected = DetectionGeometry.selectNodesForHandles(matchedCandidates, tips, density)
+        if (selected.isEmpty()) return null
+
+        if (selected.size == 1) {
+            val cand = selected.first()
+            val node = matchedNodes[cand.index]
+            val rawText = node.text?.toString().orEmpty().ifBlank { cand.text }
+            if (rawText.isBlank()) return null
+
+            val sliced = if (node.text != null) {
+                sliceTextByHandleTips(node, rawText, tips, SliceMode.FULL_SPAN)
+            } else {
+                null
+            }
+            val clean = SelectionFilter.sanitizeCandidate(
+                sliced ?: rawText,
+                isPassword = false,
+                hintText = node.hintText?.toString()
+            ) ?: return null
+
+            DiagLog.d { "HANDLE_HIT pkg=$expectedPackage nodes=1 exactSlice=${sliced != null} text='${clean.take(48)}' rect=${cand.bounds}" }
+            return ResolvedSelection(clean, node, cand.bounds)
+        }
+
+        // Multi-node / multi-paragraph Compose selection
+        val parts = mutableListOf<String>()
+        var unionL = Int.MAX_VALUE
+        var unionT = Int.MAX_VALUE
+        var unionR = Int.MIN_VALUE
+        var unionB = Int.MIN_VALUE
+
+        for (i in selected.indices) {
+            val cand = selected[i]
+            val node = matchedNodes[cand.index]
+            val rawText = node.text?.toString().orEmpty().ifBlank { cand.text }
+            if (rawText.isBlank()) continue
+
+            val piece = when (i) {
+                0 -> if (node.text != null) {
+                    sliceTextByHandleTips(node, rawText, tips, SliceMode.FROM_START_TO_END_OF_TEXT) ?: rawText
+                } else {
+                    rawText
                 }
-                val dyEnd = when {
-                    endTipY in r.top..r.bottom -> 0
-                    else -> minOf(abs(r.top - endTipY), abs(r.bottom - endTipY))
+                selected.lastIndex -> if (node.text != null) {
+                    sliceTextByHandleTips(node, rawText, tips, SliceMode.FROM_BEGINNING_TO_END_TIP) ?: rawText
+                } else {
+                    rawText
                 }
-                dyStart + dyEnd
-            }.thenBy { (_, r) -> r.width() * r.height() }
-        )
+                else -> rawText
+            }
+            if (piece.isNotBlank()) {
+                parts.add(piece)
+                if (cand.bounds.left < unionL) unionL = cand.bounds.left
+                if (cand.bounds.top < unionT) unionT = cand.bounds.top
+                if (cand.bounds.right > unionR) unionR = cand.bounds.right
+                if (cand.bounds.bottom > unionB) unionB = cand.bounds.bottom
+            }
+        }
 
-        val primary = sorted.first()
-        val node = primary.first
-        val nodeRect = primary.second
-        val fullText = node.text?.toString().orEmpty()
-        if (fullText.isBlank()) return null
+        val merged = DetectionGeometry.mergeSpanSlices(parts)
+        val clean = SelectionFilter.sanitizeCandidate(merged, isPassword = false) ?: return null
+        val unionBox = if (unionL < unionR && unionT < unionB) {
+            Box(unionL, unionT, unionR, unionB)
+        } else {
+            selected.first().bounds
+        }
+        val primaryNode = matchedNodes[selected.first().index]
+        DiagLog.d { "HANDLE_HIT pkg=$expectedPackage nodes=${selected.size} text='${clean.take(48)}' rect=$unionBox" }
+        return ResolvedSelection(clean, primaryNode, unionBox)
+    }
 
-        // Try exact character-index extraction using Android's character-location accessibility API
-        val sliced = sliceTextByHandleTips(node, fullText, startTipX, startTipY, endTipX, endTipY)
-        val clean = SelectionFilter.sanitizeCandidate(sliced ?: fullText, isPassword = false, hintText = node.hintText?.toString())
-            ?: return null
+    private fun readNodeCandidateText(node: AccessibilityNodeInfo): String {
+        val t = node.text?.toString()?.trim().orEmpty()
+        if (t.isNotEmpty()) return t
+        if (node.childCount == 0 && !isLikelyNonTextChromeWidget(node)) {
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (d.isNotEmpty()) return d
+        }
+        return ""
+    }
 
-        DiagLog.d { "HANDLE_HIT pkg=$expectedPackage exactSlice=${sliced != null} text='${clean.take(48)}' rect=$nodeRect" }
-        return ResolvedSelection(clean, node, nodeRect.toBox())
+    private fun isLikelyNonTextChromeWidget(node: AccessibilityNodeInfo): Boolean {
+        val cls = node.className?.toString().orEmpty()
+        return cls.endsWith("ImageView") ||
+            cls.endsWith("ImageButton") ||
+            cls.endsWith("Button") ||
+            cls.endsWith("CheckBox") ||
+            cls.endsWith("Switch")
     }
 
     private fun sliceTextByHandleTips(
         node: AccessibilityNodeInfo,
         raw: String,
-        startTipX: Int,
-        startTipY: Int,
-        endTipX: Int,
-        endTipY: Int
+        tips: HandleTips,
+        mode: SliceMode
     ): String? {
-        val len = minOf(raw.length, 400)
-        if (len < 2) return null
-        val rects = queryAllCharacterRects(node, 0, len) ?: return null
-        if (rects.isEmpty()) return null
-
-        var bestStartIdx = -1
-        var bestStartDist = Float.MAX_VALUE
-        var bestEndIdx = -1
-        var bestEndDist = Float.MAX_VALUE
-
-        for (i in rects.indices) {
-            val r = rects[i] ?: continue
-            if (r.isEmpty) continue
-            val dyS = abs(r.bottom - startTipY) * 2.2f
-            val dxS = abs(r.left - startTipX)
-            val dS = dxS + dyS
-            if (dS < bestStartDist) {
-                bestStartDist = dS
-                bestStartIdx = i
-            }
-
-            val dyE = abs(r.bottom - endTipY) * 2.2f
-            val dxE = abs(r.right - endTipX)
-            val dE = dxE + dyE
-            if (dE < bestEndDist) {
-                bestEndDist = dE
-                bestEndIdx = i
-            }
-        }
-
-        if (bestStartIdx < 0 || bestEndIdx < 0) return null
-        val maxDist = dp(140).toFloat()
-        if (bestStartDist > maxDist || bestEndDist > maxDist) return null
-        val s = minOf(bestStartIdx, bestEndIdx).coerceIn(0, raw.length - 1)
-        val e = (maxOf(bestStartIdx, bestEndIdx) + 1).coerceIn(s + 1, raw.length)
-        // Expand partial edge characters to full word boundaries if handles clipped mid-word slightly
-        return raw.substring(s, e).trim().takeIf { it.isNotEmpty() }
+        if (raw.length < 2) return null
+        val charBoxes = queryAllCharacterRectsChunked(node, raw.length) ?: return null
+        return DetectionGeometry.sliceTextByCharBoxes(
+            raw = raw,
+            charBoxes = charBoxes,
+            startTipX = tips.startTipX,
+            startTipY = tips.startTipY,
+            endTipX = tips.endTipX,
+            endTipY = tips.endTipY,
+            maxDistPx = dp(140).toFloat(),
+            mode = mode
+        )
     }
 
-    private fun queryAllCharacterRects(node: AccessibilityNodeInfo, startIndex: Int, length: Int): Array<RectF?>? {
+    /**
+     * Queries character bounding boxes in 400-char chunks up to 2,400 chars so long messages and
+     * multi-paragraph Compose nodes slice accurately even near the bottom. Stops after 1 IPC call
+     * if the target node doesn't support `EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY`.
+     */
+    private fun queryAllCharacterRectsChunked(node: AccessibilityNodeInfo, totalLength: Int): List<CharBox?>? {
+        val targetLen = minOf(totalLength, 2400)
+        if (targetLen <= 0) return null
+        val chunkSize = 400
+        val out = ArrayList<CharBox?>(targetLen)
+        var offset = 0
+        while (offset < targetLen) {
+            val len = minOf(chunkSize, targetLen - offset)
+            val chunk = queryCharacterRectChunk(node, offset, len)
+            if (chunk == null) {
+                return if (out.isEmpty()) null else out
+            }
+            for (rf in chunk) {
+                out.add(if (rf != null && !rf.isEmpty) CharBox(rf.left, rf.top, rf.right, rf.bottom) else null)
+            }
+            offset += len
+        }
+        return if (out.isEmpty()) null else out
+    }
+
+    private fun queryCharacterRectChunk(node: AccessibilityNodeInfo, startIndex: Int, length: Int): Array<RectF?>? {
         if (length <= 0) return null
         return runCatching {
             val args = Bundle().apply {

@@ -57,6 +57,7 @@ class SelAccessibilityService : AccessibilityService() {
 
         private const val DIRECT_TOOLBAR_WAIT_MS = 420L
         private const val DIRECT_MAGNIFIER_RECHECK_MS = 260L
+        private const val LIVE_DRAG_REFRESH_MS = 220L
     }
 
     private data class PendingDirectSelection(
@@ -94,6 +95,8 @@ class SelAccessibilityService : AccessibilityService() {
 
     private var pendingWindowsCheck: Runnable? = null
     private var pendingHandleProbe: Runnable? = null
+    private var pendingLiveRefresh: Runnable? = null
+    private var lastVisibleGeomSig: String = ""
     private var pendingProbe1: Runnable? = null
     private var pendingProbe2: Runnable? = null
     private var pendingProbeSource: AccessibilityNodeInfo? = null
@@ -154,6 +157,8 @@ class SelAccessibilityService : AccessibilityService() {
                         if (::actionExecutor.isInitialized) actionExecutor.clearUndo()
                         cancelPendingDirectSelection()
                         cancelWindowsCheck()
+                        cancelHandleProbe()
+                        cancelLiveRefresh()
                         cancelProbes()
                         dispatch(PopupEvent.BackOrHomePressed)
                     }
@@ -203,6 +208,7 @@ class SelAccessibilityService : AccessibilityService() {
         cancelPendingDirectSelection()
         cancelWindowsCheck()
         cancelHandleProbe()
+        cancelLiveRefresh()
         cancelProbes()
         scanExecutor?.shutdownNow()
         scanExecutor = null
@@ -217,6 +223,8 @@ class SelAccessibilityService : AccessibilityService() {
             handler.post {
                 cancelPendingDirectSelection()
                 cancelWindowsCheck()
+                cancelHandleProbe()
+                cancelLiveRefresh()
                 cancelProbes()
                 dispatch(PopupEvent.Dismiss)
             }
@@ -247,6 +255,8 @@ class SelAccessibilityService : AccessibilityService() {
         handler.postDelayed({
             cancelPendingDirectSelection()
             cancelWindowsCheck()
+            cancelHandleProbe()
+            cancelLiveRefresh()
             cancelProbes()
             val clean = SelectionFilter.sanitizeCandidate(text) ?: return@postDelayed
             currentNode = selectionResolver.findFocusedNode()
@@ -468,9 +478,11 @@ class SelAccessibilityService : AccessibilityService() {
         val buffered = pendingDirectSelection
         if (buffered != null && (now() - buffered.capturedAtMs) < 2500L) {
             cancelPendingDirectSelection()
+            cancelLiveRefresh()
             currentNode = buffered.node
             lastSelectionBounds = buffered.bounds
             lastSelectionBoundsMs = now()
+            lastVisibleGeomSig = "${toolbar.signature}|${snap.selectionHandlesSig}"
             dispatch(
                 event = PopupEvent.SelectionDetected(
                     text = buffered.text,
@@ -494,6 +506,10 @@ class SelAccessibilityService : AccessibilityService() {
                     density = selectionResolver.density
                 )
                 overlayController.syncPositionToAnchor(anchor, snap.viewport)
+                val liveGeomSig = "${toolbar.signature}|${snap.selectionHandlesSig}"
+                if (liveGeomSig != lastVisibleGeomSig) {
+                    scheduleLiveSelectionRefresh(liveGeomSig)
+                }
             }
             return
         }
@@ -532,6 +548,80 @@ class SelAccessibilityService : AccessibilityService() {
         pendingHandleProbe = null
     }
 
+    private fun cancelLiveRefresh() {
+        pendingLiveRefresh?.let { handler.removeCallbacks(it) }
+        pendingLiveRefresh = null
+    }
+
+    /**
+     * Debounced live text refresh when the user drags selection handles while the popup bar is
+     * already visible (keeps text & smart chips like Translate / Math / Currency / OTP in sync
+     * even in apps that don't emit `TYPE_VIEW_TEXT_SELECTION_CHANGED`!).
+     */
+    private fun scheduleLiveSelectionRefresh(targetGeomSig: String) {
+        cancelLiveRefresh()
+        val r = Runnable {
+            pendingLiveRefresh = null
+            if (PrefsStore.isServicePaused(this)) return@Runnable
+            val cur = stateMachine.state
+            if (cur !is PopupState.Visible || cur.isStandalone || cur.mode != PopupMode.Bar) return@Runnable
+
+            val freshSnap = selectionResolver.captureScreenSnapshot(force = true, allowStaleToolbar = false)
+            val tb = freshSnap.toolbar ?: return@Runnable
+            if (freshSnap.hasMagnifierOrTransientFloating) {
+                scheduleLiveSelectionRefresh(targetGeomSig)
+                return@Runnable
+            }
+            val liveGeomSig = "${tb.signature}|${freshSnap.selectionHandlesSig}"
+            if (liveGeomSig != targetGeomSig) return@Runnable
+
+            val gen = scanGeneration.incrementAndGet()
+            val handles = freshSnap.selectionHandles
+            val hPkg = freshSnap.selectionHandlesPkg
+            val pkgSnapshot = activePackage.ifEmpty { cur.sourcePackage }
+            getOrCreateScanExecutor().execute {
+                val hit = runCatching {
+                    selectionResolver.findSelectionAcrossAppWindows(
+                        preferredRoot = null,
+                        toolbarBounds = tb.bounds,
+                        toolbarWindowId = tb.windowId
+                    )
+                }.getOrNull() ?: if (handles.size >= 2) {
+                    runCatching {
+                        selectionResolver.findSelectionFromHandles(handles, hPkg.ifEmpty { pkgSnapshot })
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                handler.post {
+                    if (gen != scanGeneration.get()) return@post
+                    val latestState = stateMachine.state
+                    if (latestState !is PopupState.Visible || latestState.isStandalone || latestState.mode != PopupMode.Bar) return@post
+                    lastVisibleGeomSig = liveGeomSig
+                    if (hit == null || hit.text == latestState.text) return@post
+
+                    DiagLog.d { "LIVE_REFRESH pkg=$pkgSnapshot text='${hit.text.take(40)}'" }
+                    currentNode = hit.node
+                    lastSelectionBounds = hit.bounds
+                    lastSelectionBoundsMs = now()
+                    dispatch(
+                        event = PopupEvent.SelectionDetected(
+                            text = hit.text,
+                            sourcePackage = pkgSnapshot,
+                            isEditable = hit.node?.isEditable == true,
+                            toolbarSig = tb.signature,
+                            isStandalone = false,
+                            nowMs = now()
+                        ),
+                        preCapturedSnap = freshSnap
+                    )
+                }
+            }
+        }
+        pendingLiveRefresh = r
+        handler.postDelayed(r, LIVE_DRAG_REFRESH_MS)
+    }
+
     private fun scheduleHandleSelectionProbe(initialSnap: ScreenSnapshot) {
         cancelHandleProbe()
         val expectedSig = initialSnap.selectionHandlesSig
@@ -540,6 +630,10 @@ class SelAccessibilityService : AccessibilityService() {
             if (PrefsStore.isServicePaused(this)) return@Runnable
             val freshSnap = selectionResolver.captureScreenSnapshot(force = true, allowStaleToolbar = false)
             if (freshSnap.toolbar != null || freshSnap.selectionHandles.size < 2) return@Runnable
+            if (freshSnap.hasMagnifierOrTransientFloating) {
+                scheduleHandleSelectionProbe(freshSnap)
+                return@Runnable
+            }
             val liveSig = freshSnap.selectionHandlesSig
             if (liveSig != expectedSig || liveSig == stateMachine.lastDismissedToolbarSig) return@Runnable
             val cur = stateMachine.state
@@ -559,6 +653,7 @@ class SelAccessibilityService : AccessibilityService() {
                     currentNode = hit.node
                     lastSelectionBounds = hit.bounds
                     lastSelectionBoundsMs = now()
+                    lastVisibleGeomSig = "|$liveSig"
                     dispatch(
                         event = PopupEvent.SelectionDetected(
                             text = hit.text,
@@ -601,6 +696,7 @@ class SelAccessibilityService : AccessibilityService() {
                 return@Runnable
             }
             pendingDirectSelection = null
+            lastVisibleGeomSig = "${freshSnap.toolbar?.signature.orEmpty()}|${freshSnap.selectionHandlesSig}"
             dispatch(
                 event = PopupEvent.SelectionDetected(
                     text = curPending.text,
@@ -639,6 +735,8 @@ class SelAccessibilityService : AccessibilityService() {
 
             if (snap.toolbar != null || stateMachine.state is PopupState.Visible) {
                 cancelPendingDirectSelection()
+                cancelLiveRefresh()
+                lastVisibleGeomSig = "${snap.toolbar?.signature.orEmpty()}|${snap.selectionHandlesSig}"
                 dispatch(
                     event = PopupEvent.SelectionDetected(
                         text = resolved.text,
@@ -719,6 +817,9 @@ class SelAccessibilityService : AccessibilityService() {
         val pkgSnapshot = pendingProbePkg.ifEmpty { activePackage }
         val sigSnapshot = pendingProbeSig.ifEmpty { snap.toolbar?.signature.orEmpty() }
         val toolbar = snap.toolbar
+        val handles = snap.selectionHandles
+        val handlePkg = snap.selectionHandlesPkg
+        val handleSig = snap.selectionHandlesSig
 
         getOrCreateScanExecutor().execute {
             val treeHit = runCatching {
@@ -727,7 +828,18 @@ class SelAccessibilityService : AccessibilityService() {
                     toolbarBounds = toolbar?.bounds,
                     toolbarWindowId = toolbar?.windowId ?: -1
                 )
-            }.getOrNull()
+            }.getOrNull() ?: if (handles.size >= 2) {
+                // Unified Compose fallback: app showed BOTH a floating toolbar AND 2 teardrop
+                // handles without populating textSelectionStart..End!
+                runCatching {
+                    selectionResolver.findSelectionFromHandles(
+                        handles = handles,
+                        expectedPackage = handlePkg.ifEmpty { pkgSnapshot }
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
 
             handler.post {
                 if (gen != scanGeneration.get()) return@post
@@ -739,6 +851,7 @@ class SelAccessibilityService : AccessibilityService() {
                     currentNode = treeHit.node
                     lastSelectionBounds = treeHit.bounds
                     lastSelectionBoundsMs = now()
+                    lastVisibleGeomSig = "$sigSnapshot|$handleSig"
                     dispatch(
                         event = PopupEvent.SelectionDetected(
                             text = treeHit.text,
@@ -774,6 +887,9 @@ class SelAccessibilityService : AccessibilityService() {
                     scanGeneration.incrementAndGet()
                     cancelPendingDirectSelection()
                     cancelWindowsCheck()
+                    cancelHandleProbe()
+                    cancelLiveRefresh()
+                    lastVisibleGeomSig = ""
                     overlayController.hide()
                 }
                 is PopupEffect.ScheduleProbe -> scheduleProbeRunnables(effect.firstDelayMs, effect.secondDelayMs)
