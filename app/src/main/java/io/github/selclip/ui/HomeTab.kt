@@ -105,7 +105,7 @@ class HomeTab(
 
             addView(UiKit.sectionTitle(activity, "Quick Tips"))
             val tipsCard = UiKit.card(activity).apply {
-                addView(UiKit.text(activity, "• Docks directly below Android's native selection popup in browsers and apps.", 12.5f, p.fgPrimaryInt))
+                addView(UiKit.text(activity, "• Docks cleanly above Android's selection bar so highlighted text and drag handles stay unobstructed.", 12.5f, p.fgPrimaryInt))
                 addView(UiKit.text(activity, "• Tap Search or YT for instant lookup; long-press either for all engines or time filters.", 12.5f, p.fgPrimaryInt).apply {
                     setPadding(0, dp(6), 0, 0)
                 })
@@ -120,14 +120,14 @@ class HomeTab(
 
             addView(UiKit.sectionTitle(activity, "Browser Auto-Popup Tips"))
             val browserCard = UiKit.card(activity).apply {
-                addView(UiKit.text(activity, "• Firefox: Works automatically on the first selection.", 12.5f, p.fgPrimaryInt))
-                addView(UiKit.text(activity, "• Vivaldi (Android 16.0): Disable vivaldi://flags/#enable-accessibility-extended-selection for automatic popups.", 12.5f, p.fgPrimaryInt).apply {
+                addView(UiKit.text(activity, "• Chrome, Vivaldi, Helium, Hermit & WebView: Works automatically on Android 16.1+ / 17.", 12.5f, p.fgPrimaryInt))
+                addView(UiKit.text(activity, "• Firefox & GeckoView: Works automatically on the first selection.", 12.5f, p.fgPrimaryInt).apply {
                     setPadding(0, dp(6), 0, 0)
                 })
-                addView(UiKit.text(activity, "• WebLibre: Set accessibility.force_disabled to 0 in about:config.", 12.5f, p.fgPrimaryInt).apply {
+                addView(UiKit.text(activity, "• WebLibre: Set accessibility.force_disabled to 0 in about:config if disabled.", 12.5f, p.fgPrimaryInt).apply {
                     setPadding(0, dp(6), 0, 0)
                 })
-                addView(UiKit.text(activity, "• Chrome: Tap \"Sel\" in Android's selection menu for the instant floating bar.", 12.5f, p.fgPrimaryInt).apply {
+                addView(UiKit.text(activity, "• Android 16.0 Chromium fallback: Tap \"Sel\" in the selection menu or disable #enable-accessibility-extended-selection.", 12.5f, p.fgPrimaryInt).apply {
                     setPadding(0, dp(6), 0, 0)
                 })
             }

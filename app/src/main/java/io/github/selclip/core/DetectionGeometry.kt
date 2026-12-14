@@ -69,7 +69,53 @@ data class TextNodeCandidate(
  */
 object DetectionGeometry {
 
+    private val toolbarContainerIdTokens = listOf(
+        "floating_popup_container",
+        "floating_toolbar_popup_container",
+        "floating_toolbar_container",
+        "floating_toolbar_main_panel",
+        "text_selection_popup",
+        "action_mode_floating"
+    )
+
     private fun dp(v: Int, density: Float): Int = (v * density).toInt()
+
+    /**
+     * Recognizes AOSP / Android 17 / Chromium / OEM `LocalFloatingToolbarPopup` container IDs
+     * (e.g. `android:id/floating_popup_container`) where the OS may not expose inner button text
+     * nodes to Accessibility services.
+     */
+    fun isToolbarContainerId(viewIdResourceName: String): Boolean {
+        if (viewIdResourceName.isEmpty()) return false
+        val lower = viewIdResourceName.lowercase()
+        return toolbarContainerIdTokens.any { it in lower }
+    }
+
+    /**
+     * Validates and returns the toolbar bounding box for a matched floating-toolbar container ID.
+     */
+    fun matchToolbarContainerBounds(
+        nodeBounds: Box,
+        windowBounds: Box,
+        screenW: Int,
+        topInset: Int,
+        visBottom: Int,
+        density: Float
+    ): Box? {
+        val candidate = when {
+            !windowBounds.isEmpty &&
+                windowBounds.width in dp(72, density)..(screenW * 0.99f).toInt() &&
+                windowBounds.height in dp(24, density)..dp(180, density) -> windowBounds
+            !nodeBounds.isEmpty &&
+                nodeBounds.width in dp(72, density)..(screenW * 0.99f).toInt() &&
+                nodeBounds.height in dp(24, density)..dp(160, density) -> nodeBounds
+            else -> return null
+        }
+        if (candidate.bottom < topInset - dp(16, density) || candidate.top > visBottom + dp(16, density)) {
+            return null
+        }
+        return candidate
+    }
 
     fun classifyWindow(
         bounds: Box,

@@ -327,6 +327,9 @@ class SelAccessibilityService : AccessibilityService() {
                 DiagLog.d { "WIN_STATE pkg=$pkg cls=$cls transient=$isTransient overlay=$isEdgeOrSmallOverlay prev=$activePackage" }
                 if (isEdgeOrSmallOverlay) return
                 if (pkg == "com.android.systemui" && !isTransient) {
+                    val isRealTakeover = SelectionFilter.isSystemUiTakeoverClass(cls) ||
+                        runCatching { rootInActiveWindow?.packageName?.toString() == "com.android.systemui" }.getOrDefault(false)
+                    if (!isRealTakeover) return
                     currentNode = null
                     actionExecutor.clearUndo()
                     cancelPendingDirectSelection()
@@ -383,12 +386,13 @@ class SelAccessibilityService : AccessibilityService() {
             // Long-press fires while user's finger is still down (Magnifier active).
             // Reset memory and remember source node ONLY — never spawn blindly before finger-up!
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> {
-                if (pkg != packageName && !SelectionFilter.isSystemUiOrFramework(pkg) && !SelectionFilter.isImePackage(pkg)) {
+                if (pkg.isNotEmpty() && pkg != packageName && !SelectionFilter.isSystemUiOrFramework(pkg) && !SelectionFilter.isImePackage(pkg)) {
                     lastSelectionActivityMs = now()
+                    activePackage = pkg
                     DiagLog.d { "LONG_CLICK pkg=$pkg cls=$cls active=$activePackage" }
                     stateMachine.resetToolbarMemory()
                     pendingProbeSource = event.source
-                    pendingProbePkg = activePackage.ifEmpty { pkg }
+                    pendingProbePkg = pkg
                     pendingProbeSig = ""
                 }
             }
@@ -902,23 +906,24 @@ class SelAccessibilityService : AccessibilityService() {
 
     private fun scheduleProbeRunnables(firstDelayMs: Long, secondDelayMs: Long) {
         cancelProbes()
-        val first = Runnable {
-            if (stateMachine.state is PopupState.Visible) return@Runnable
-            val snap = selectionResolver.captureScreenSnapshot(force = true, allowStaleToolbar = false)
-            if (snap.toolbar != null) {
-                launchAsyncSpatialProbe(snap = snap, allowRetryScheduleOnMiss = false)
-            }
-
-            // One delayed retry for lazy WebView accessibility trees waking up (~160ms) — still ZERO clipboard!
-            val second = Runnable {
-                if (stateMachine.state is PopupState.Visible) return@Runnable
+        val second = Runnable {
+            if (stateMachine.state !is PopupState.Visible) {
                 val snap2 = selectionResolver.captureScreenSnapshot(force = true, allowStaleToolbar = false)
                 if (snap2.toolbar != null) {
                     launchAsyncSpatialProbe(snap = snap2, allowRetryScheduleOnMiss = false)
                 }
             }
-            pendingProbe2 = second
-            handler.postDelayed(second, secondDelayMs)
+        }
+        val first = Runnable {
+            if (stateMachine.state !is PopupState.Visible) {
+                val snap = selectionResolver.captureScreenSnapshot(force = true, allowStaleToolbar = false)
+                if (snap.toolbar != null) {
+                    launchAsyncSpatialProbe(snap = snap, allowRetryScheduleOnMiss = false)
+                }
+                // One delayed retry for lazy WebView accessibility trees waking up (~160ms) — still ZERO clipboard!
+                pendingProbe2 = second
+                handler.postDelayed(second, secondDelayMs)
+            }
         }
         pendingProbe1 = first
         handler.postDelayed(first, firstDelayMs)

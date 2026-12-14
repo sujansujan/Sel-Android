@@ -37,13 +37,31 @@ object SelectionFilter {
     }
 
     private val geckoBrowserTokens = listOf(
-        "firefox", "mozilla", "weblibre", "gecko", "fennec", "mull", "waterfox", "ironfox", "iceraven"
+        "firefox", "mozilla", "fenix", "focus", "klar", "weblibre", "gecko",
+        "fennec", "mull", "waterfox", "ironfox", "iceraven", "torproject"
     )
 
     fun isGeckoBrowserPackage(pkg: String): Boolean {
         if (pkg.isEmpty()) return false
         val p = pkg.lowercase()
         return geckoBrowserTokens.any { it in p }
+    }
+
+    private val systemUiTakeoverTokens = listOf(
+        "notificationshade", "statusbar", "keyguard", "recents", "overview",
+        "shade", "bouncer", "quicksettings", "volumedialog", "powermenu",
+        "globalactions", "lockscreen"
+    )
+
+    /**
+     * Returns true for genuine full-screen/modal SystemUI surfaces (Notification Shade, Recents,
+     * Lockscreen, Volume/Power menus) as opposed to transient `android.widget.FrameLayout` flashes
+     * that HyperOS / Android 17 emit mid-selection while a browser remains the active window.
+     */
+    fun isSystemUiTakeoverClass(className: String): Boolean {
+        if (className.isEmpty()) return false
+        val c = className.lowercase()
+        return systemUiTakeoverTokens.any { it in c }
     }
 
     fun isSystemUiOrFramework(pkg: String): Boolean {

@@ -37,7 +37,12 @@ class SelectionFilterTest {
 
         assertTrue(SelectionFilter.isGeckoBrowserPackage("org.mozilla.firefox"))
         assertTrue(SelectionFilter.isGeckoBrowserPackage("eu.weblibre.gecko.alpha"))
+        assertTrue(SelectionFilter.isGeckoBrowserPackage("org.torproject.torbrowser"))
         assertFalse(SelectionFilter.isGeckoBrowserPackage("com.vivaldi.browser"))
+
+        assertTrue(SelectionFilter.isSystemUiTakeoverClass("com.android.systemui.shade.NotificationShadeWindowView"))
+        assertTrue(SelectionFilter.isSystemUiTakeoverClass("com.android.systemui.recents.RecentsActivity"))
+        assertFalse(SelectionFilter.isSystemUiTakeoverClass("android.widget.FrameLayout"))
 
         assertTrue(SelectionFilter.isSystemUiOrFramework("miui.systemui.plugin"))
         assertEquals("hello", SelectionFilter.sanitizeCandidate("\uFFFC hello \uFFFC"))

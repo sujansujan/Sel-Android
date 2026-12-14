@@ -341,18 +341,19 @@ class SelectionResolver(
         windowRect: Rect,
         realW: Int,
         realH: Int,
-        @Suppress("UNUSED_PARAMETER") topInset: Int,
+        topInset: Int,
         visBottom: Int
     ): FloatingScanResult {
         val matchedButtons = mutableListOf<Box>()
         val clickableButtons = mutableListOf<Box>()
+        var containerHitBox: Box? = null
         var copyBtn: AccessibilityNodeInfo? = null
 
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
         var visited = 0
 
-        while (queue.isNotEmpty() && visited < 48) {
+        while (queue.isNotEmpty() && visited < 64) {
             val (node, depth) = queue.removeFirst()
             visited++
             if (node.isVisibleToUser) {
@@ -360,6 +361,19 @@ class SelectionResolver(
                 val rawLabel = node.text?.toString()?.trim().orEmpty()
                     .ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }
                 val labelLower = rawLabel.lowercase()
+
+                if (containerHitBox == null && DetectionGeometry.isToolbarContainerId(idRes)) {
+                    val nr = Rect()
+                    node.getBoundsInScreen(nr)
+                    containerHitBox = DetectionGeometry.matchToolbarContainerBounds(
+                        nodeBounds = nr.toBox(),
+                        windowBounds = windowRect.toBox(),
+                        screenW = realW,
+                        topInset = topInset,
+                        visBottom = visBottom,
+                        density = density
+                    )
+                }
 
                 val isIdHit = idRes.isNotEmpty() && toolbarIdHints.any { hint ->
                     idRes == hint || idRes.endsWith("/$hint") || idRes.contains("floating_toolbar")
@@ -385,7 +399,7 @@ class SelectionResolver(
                 }
             }
 
-            if (depth < 6) {
+            if (depth < 8) {
                 val c = minOf(node.childCount, 12)
                 for (i in 0 until c) {
                     runCatching { node.getChild(i) }.getOrNull()?.let { queue.add(it to depth + 1) }
@@ -393,18 +407,23 @@ class SelectionResolver(
             }
         }
 
-        // STRICT verification: require at least ONE genuine selection toolbar button ID or keyword
-        // (Copy/Cut/Select all/Share/Web search/Translate/Sel) so unrelated floating tooltips or
-        // browser popups NEVER false-trigger Sel! (Icon-only bars are promoted ONLY when 2 handles exist.)
-        if (matchedButtons.isEmpty()) return FloatingScanResult(null, clickableButtons)
-
-        val finalBounds = if (windowRect.height() in dp(28)..dp(148) &&
-            windowRect.width() in dp(72)..(realW * 0.99f).toInt()
-        ) {
-            windowRect.toBox()
-        } else {
-            DetectionGeometry.unionToolbarButtons(matchedButtons, density)
-                ?: return FloatingScanResult(null, clickableButtons)
+        // STRICT verification: require at least ONE genuine selection toolbar button ID/keyword
+        // OR an AOSP/Android 17 floating selection toolbar container ID (`floating_popup_container`)
+        // so unrelated floating tooltips or browser popups NEVER false-trigger Sel!
+        val finalBounds = when {
+            matchedButtons.isNotEmpty() -> {
+                if (windowRect.height() in dp(28)..dp(148) &&
+                    windowRect.width() in dp(72)..(realW * 0.99f).toInt()
+                ) {
+                    windowRect.toBox()
+                } else {
+                    DetectionGeometry.unionToolbarButtons(matchedButtons, density)
+                        ?: containerHitBox
+                        ?: return FloatingScanResult(null, clickableButtons)
+                }
+            }
+            containerHitBox != null -> containerHitBox
+            else -> return FloatingScanResult(null, clickableButtons)
         }
 
         val q = dp(18).coerceAtLeast(24)
@@ -1129,6 +1148,7 @@ class SelectionResolver(
         // Case 1: Single-node selection (most common: word or phrase inside one paragraph/span)
         if (startNode == endNode) {
             val raw = startNode.text?.toString().orEmpty()
+                .ifEmpty { startNode.contentDescription?.toString().orEmpty() }
             if (raw.isEmpty() || startOffset < 0 || endOffset < 0 || startOffset == endOffset) return null
             val s = minOf(startOffset, endOffset).coerceIn(0, raw.length)
             val e = maxOf(startOffset, endOffset).coerceIn(0, raw.length)
@@ -1142,11 +1162,40 @@ class SelectionResolver(
             return ResolvedSelection(sub, startNode, bounds)
         }
 
-        // Case 2: Multi-node selection spanning multiple HTML elements (e.g., <a>, <b>, multiple <p>)
-        val collected = collectMultiNodeSelection(containerNode, startNode, startOffset, endNode, endOffset)
+        // Case 2: Multi-node selection spanning multiple HTML elements (e.g., <a>, <b>, multiple <p>).
+        // Walk from the Lowest Common Ancestor of startNode & endNode so deep articles never hit DFS limits!
+        val scanRoot = findLowestCommonAncestor(startNode, endNode, fallback = containerNode)
+        val collected = collectMultiNodeSelection(scanRoot, startNode, startOffset, endNode, endOffset)
             ?: return null
         val clean = SelectionFilter.sanitizeCandidate(collected.first) ?: return null
         return ResolvedSelection(clean, startNode, collected.second)
+    }
+
+    private fun findLowestCommonAncestor(
+        a: AccessibilityNodeInfo,
+        b: AccessibilityNodeInfo,
+        fallback: AccessibilityNodeInfo
+    ): AccessibilityNodeInfo {
+        val ancestors = HashSet<AccessibilityNodeInfo>(16)
+        var cur: AccessibilityNodeInfo? = a
+        var hops = 0
+        while (cur != null && hops < 24) {
+            val node = cur
+            ancestors.add(node)
+            if (node == fallback) break
+            cur = runCatching { node.parent }.getOrNull()
+            hops++
+        }
+        cur = b
+        hops = 0
+        while (cur != null && hops < 24) {
+            val node = cur
+            if (node in ancestors) return node
+            if (node == fallback) break
+            cur = runCatching { node.parent }.getOrNull()
+            hops++
+        }
+        return fallback
     }
 
     private fun collectMultiNodeSelection(
@@ -1162,7 +1211,7 @@ class SelectionResolver(
         var finished = false
         var firstBoundaryIsStart = true
         var visited = 0
-        val maxVisit = 700
+        val maxVisit = 1200
         val tmpRect = Rect()
 
         fun expandBounds(node: AccessibilityNodeInfo) {
@@ -1232,7 +1281,7 @@ class SelectionResolver(
     }
 
     private fun resolveExactBounds(node: AccessibilityNodeInfo, raw: String, start: Int, end: Int): Box {
-        val (realW, realH) = readRealScreenSize()
+        val (_, realH) = readRealScreenSize()
         val exact = queryCharacterRangeRect(node, start, (end - start).coerceIn(1, 200))
         if (exact != null && exact.width() > 2 && exact.height() > 2 && exact.bottom > 0 && exact.top < realH) {
             return exact.toBox()

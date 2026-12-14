@@ -201,4 +201,36 @@ class DetectionGeometryTest {
         val sig2 = DetectionGeometry.computeHandleSignature("app.clearsms", h2, d)
         assertTrue(sig1.isNotEmpty() && sig2.isNotEmpty() && sig1 != sig2)
     }
+
+    @Test
+    fun `isToolbarContainerId and matchToolbarContainerBounds match Android 17 browser floating_popup_container`() {
+        assertTrue(DetectionGeometry.isToolbarContainerId("android:id/floating_popup_container"))
+        assertTrue(DetectionGeometry.isToolbarContainerId("com.android.chrome:id/floating_popup_container"))
+        assertTrue(DetectionGeometry.isToolbarContainerId("android:id/floating_toolbar_container"))
+        assertTrue(!DetectionGeometry.isToolbarContainerId("com.android.chrome:id/url_bar"))
+
+        // Real observed Android 17 Chrome toolbar rect (1280x2772 @ ~3.2x -> scaled check on 1280x2772)
+        val chromeWin = Box(237, 848, 1153, 973)
+        val matched = DetectionGeometry.matchToolbarContainerBounds(
+            nodeBounds = chromeWin,
+            windowBounds = chromeWin,
+            screenW = 1280,
+            topInset = 120,
+            visBottom = 2600,
+            density = 3.2f
+        )
+        assertEquals(chromeWin, matched)
+
+        // Reject tiny tooltip or huge fullscreen container
+        assertNull(
+            DetectionGeometry.matchToolbarContainerBounds(
+                nodeBounds = Box(0, 0, 1280, 2772),
+                windowBounds = Box(0, 0, 1280, 2772),
+                screenW = 1280,
+                topInset = 120,
+                visBottom = 2600,
+                density = 3.2f
+            )
+        )
+    }
 }
