@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -30,6 +31,8 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_EXPORT_JSON = 1001
         private const val REQ_IMPORT_JSON = 1002
+        private const val REQ_PICK_APPEND_MD = 1003
+        private const val REQ_CREATE_APPEND_MD = 1004
     }
 
     private enum class Tab(val title: String) {
@@ -90,7 +93,9 @@ class MainActivity : Activity() {
             activity = this,
             onRebuildUi = { rebuildUi() },
             onExportJson = { launchExportJson() },
-            onImportJson = { launchImportJson() }
+            onImportJson = { launchImportJson() },
+            onPickMarkdownFile = { launchPickMarkdownFile() },
+            onCreateMarkdownFile = { launchCreateMarkdownFile() }
         )
 
         val root = LinearLayout(this).apply {
@@ -261,6 +266,46 @@ class MainActivity : Activity() {
         runCatching { startActivityForResult(intent, REQ_IMPORT_JSON) }
     }
 
+    private fun launchPickMarkdownFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/markdown", "text/plain", "application/octet-stream"))
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        @Suppress("DEPRECATION")
+        runCatching { startActivityForResult(intent, REQ_PICK_APPEND_MD) }
+    }
+
+    private fun launchCreateMarkdownFile() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/markdown"
+            putExtra(Intent.EXTRA_TITLE, "Sel-Inbox.md")
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+        @Suppress("DEPRECATION")
+        runCatching { startActivityForResult(intent, REQ_CREATE_APPEND_MD) }
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0)?.trim() else null
+            }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')?.takeIf { it.isNotEmpty() }
+            ?: "Inbox.md"
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
@@ -289,6 +334,28 @@ class MainActivity : Activity() {
                 } else {
                     Toast.makeText(this, "Invalid backup file", Toast.LENGTH_SHORT).show()
                 }
+            }
+            REQ_PICK_APPEND_MD, REQ_CREATE_APPEND_MD -> {
+                runCatching {
+                    val flags = (data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+                        .takeIf { it != 0 }
+                        ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    contentResolver.takePersistableUriPermission(uri, flags)
+                }
+                val fileName = queryDisplayName(uri)
+                PrefsStore.setAppendMarkdownTarget(this, uri.toString(), fileName)
+                val autoPinned = if (!PrefsStore.isToolPinned(this, "append_md")) {
+                    PrefsStore.toggleToolPinned(this, "append_md")
+                } else {
+                    false
+                }
+                refreshAllTabs()
+                SelAccessibilityService.instance?.refreshThemeIfVisible()
+                Toast.makeText(
+                    this,
+                    if (autoPinned) "Connected $fileName (★ pinned to bar)" else "Connected $fileName",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }

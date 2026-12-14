@@ -131,6 +131,7 @@ object ContextActionResolver {
     fun shortLabelForPinnedTool(tool: ToolSpec): String = when (tool.id) {
         "define" -> "Define"
         "translate" -> "Translate"
+        "append_md" -> "Append"
         "qr" -> "QR"
         "markdown_folder" -> "MD"
         "regex_pipe" -> "Pipe"
@@ -141,7 +142,15 @@ object ContextActionResolver {
         "case" -> "Aa"
         "speak" -> "Speak"
         "magnet" -> "Magnet"
-        else -> tool.label.substringBefore(">").trim().take(8)
+        else -> {
+            val clean = tool.label.substringBefore(">").trim()
+            if (TextTransforms.extractAppPackageTarget(tool.customTarget) != null) {
+                val base = if (clean.length <= 9) clean else clean.substringBefore(' ').trim().take(9)
+                base.lowercase().replaceFirstChar { it.uppercase() }
+            } else {
+                clean.take(9)
+            }
+        }
     }
 
     fun resolveBarActions(
@@ -150,9 +159,16 @@ object ContextActionResolver {
         pinnedTools: List<ToolSpec> = emptyList(),
         searchLabel: String = "Search",
         defaultSearchUrl: String? = "https://www.google.com/search?q={text}",
-        barOrder: List<String> = defaultBarOrder
+        barOrder: List<String> = defaultBarOrder,
+        writingModeEnabled: Boolean = true
     ): List<PopAction> {
         fun isAllowed(toolId: String): Boolean = toolId !in hiddenToolIds
+
+        // True PopClip Context Morphing: inside editable text fields, swap Reading/Search clutter
+        // for a focused in-place Writing Bar (Undo, inline compute/clean, Case, Tidy, Markdown, Translate).
+        if (ctx.isEditable && writingModeEnabled) {
+            return buildWritingBarActions(ctx, pinnedTools, ::isAllowed)
+        }
 
         val contextActions = buildContextActions(ctx, ::isAllowed)
         val searchAction = PopAction(SLOT_DEFAULT_SEARCH, searchLabel, accent = contextActions.isEmpty(), faviconUrl = defaultSearchUrl)
@@ -184,6 +200,7 @@ object ContextActionResolver {
                 SLOT_YOUTUBE -> addUnique(youtubeAction)
                 else -> {
                     val pinned = pinnedById[slot] ?: continue
+                    val appPkg = TextTransforms.extractAppPackageTarget(pinned.customTarget)
                     addUnique(
                         PopAction(
                             id = pinned.id,
@@ -192,10 +209,94 @@ object ContextActionResolver {
                             customTool = pinned,
                             faviconUrl = pinned.customTarget?.takeIf {
                                 it.startsWith("http://", true) || it.startsWith("https://", true)
-                            }
+                            },
+                            appPackage = appPkg
                         )
                     )
                 }
+            }
+        }
+
+        return result
+    }
+
+    private fun buildWritingBarActions(
+        ctx: SelectionContext,
+        pinnedTools: List<ToolSpec>,
+        isAllowed: (String) -> Boolean
+    ): List<PopAction> {
+        val result = ArrayList<PopAction>(8)
+        fun addUnique(action: PopAction) {
+            if (result.none { it.id == action.id }) result.add(action)
+        }
+
+        if (ctx.hasUndo) {
+            addUnique(PopAction("undo", "Undo", accent = true))
+        }
+
+        // Inline in-place editable transforms first (Math/Currency/Unit/Clean URL/JSON/HTML/Sort)
+        when {
+            ctx.singleUrl != null && ctx.isDirtyUrl && isAllowed("clean_url") -> {
+                addUnique(PopAction("clean_url", "Clean", accent = true))
+            }
+            ctx.mathAnswer != null -> {
+                addUnique(PopAction("apply_computed", "= ${ctx.mathAnswer}", accent = true, payload = ctx.mathAnswer))
+            }
+            ctx.currencyAnswer != null -> {
+                addUnique(PopAction("apply_computed", ctx.currencyAnswer.first, accent = true, payload = ctx.currencyAnswer.second))
+            }
+            ctx.unitAnswer != null -> {
+                addUnique(PopAction("apply_computed", ctx.unitAnswer, accent = true, payload = ctx.unitAnswer.removePrefix("= ").trim()))
+            }
+            ctx.timestampAnswer != null -> {
+                addUnique(PopAction("apply_computed", ctx.timestampAnswer.take(16), accent = true, payload = ctx.timestampAnswer))
+            }
+            ctx.base64Answer != null -> {
+                addUnique(PopAction("apply_computed", "→ ${ctx.base64Answer.take(12)}", accent = true, payload = ctx.base64Answer))
+            }
+            ctx.isJson -> {
+                addUnique(PopAction("pipe_json_pretty", "Format JSON", accent = true))
+            }
+            ctx.isHtml -> {
+                addUnique(PopAction("pipe_strip_html", "Strip HTML", accent = true))
+            }
+        }
+
+        if (ctx.hasMessyWhitespace && isAllowed("clean_text")) {
+            addUnique(PopAction("clean_text", "Tidy", accent = true))
+        }
+        if (ctx.isMultiLine && isAllowed("sort")) {
+            addUnique(PopAction("sort", "Sort"))
+        }
+        if (isAllowed("case")) {
+            addUnique(PopAction("case", "Aa"))
+        }
+        if (!ctx.hasMessyWhitespace && isAllowed("clean_text")) {
+            addUnique(PopAction("clean_text", "Tidy"))
+        }
+        if (isAllowed("markdown_folder")) {
+            addUnique(PopAction("markdown_folder", "MD"))
+        }
+        if (isAllowed("translate")) {
+            addUnique(PopAction("translate", "Translate"))
+        }
+
+        // Include any user-pinned text-transform tools (Pipe, Regex, wrapper templates) in Writing Mode
+        pinnedTools.filter { isAllowed(it.id) }.forEach { tool ->
+            val target = tool.customTarget
+            val isTransformTool = tool.id == "regex_pipe" ||
+                (target != null &&
+                    TextTransforms.extractAppPackageTarget(target) == null &&
+                    !TextTransforms.isLaunchableUriTarget(target))
+            if (isTransformTool) {
+                addUnique(
+                    PopAction(
+                        id = tool.id,
+                        label = shortLabelForPinnedTool(tool),
+                        accent = false,
+                        customTool = tool
+                    )
+                )
             }
         }
 

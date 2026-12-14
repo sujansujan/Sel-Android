@@ -7,7 +7,8 @@
 ## What Sel Does
 
 ### Native Zero-Overlap Floating Bar
-- **Unobstructed Selection & Drag Handles:** Docks cleanly above Android's native selection toolbar (flipping below the selection and teardrop handles near the top edge, or above the keyboard when typing) so you can always drag handles to select multiple words or paragraphs.
+- **Zero-Overlap Native Docking:** Docks cleanly above Android's native selection toolbar (flipping below the selection and teardrop handles near the top edge, or above the keyboard when typing) so you can always drag handles to select multiple words or paragraphs.
+- **Smart Writing Mode vs. Reading Mode:** Automatically morphs into a focused in-place **Writing Bar** (`Undo`, `Case`, `Tidy`, `Markdown`, `Translate`, inline math/URL clean) inside editable text fields, while keeping your **Reading Bar** (`Define`, `Translate`, `Search`, `YouTube`, `Append`, pinned apps) everywhere else.
 - **Native Material Look:** Matches Android's `48dp` floating pill geometry with Android 12+ Material You dynamic theming (Auto, Dark, or Light) and smooth hardware-accelerated transitions.
 - **Icons-Only Mode with Favicons:** Switch to compact **Icons Only** mode for crisp vector icons and automatically fetched, disk-cached favicons for your search portals. Long-press any icon to preview its label safely without running it.
 - **Quick Settings Tile:** Pause or resume automatic popups in one tap directly from Android's notification shade.
@@ -25,7 +26,9 @@ Sel automatically adapts its bar to whatever you highlight:
 - **In-Place Editing & Power Pipes:** Format case, clean messy whitespace/invisible chars, apply Markdown wrappers, pretty-print or minify JSON, URL-encode/decode, SHA-256 hash, ROT13, strip HTML, or extract all URLs/emails/phones/tags—replacing editable text in-place with **Undo** and zero clipboard overwrite.
 
 ### Fully Customizable
-- **Custom Search Portals & Folders:** Add any `{text}` URL rule (Reddit, GitHub, Maps, Perplexity, ChatGPT, Kagi, etc.), organize into folders, and pin favorites to the top bar.
+- **Silent Append to Local Markdown (`.md` / `.txt`):** Pick any local Markdown file once via Android's document picker (e.g. an Obsidian `Inbox.md`). Highlight a quote anywhere and tap **Append** to save `- "quote" — *App* (timestamp)` silently in ~5 ms without ever leaving the app you're reading.
+- **Direct-to-App Actions (Skip the Share Sheet):** Pick any installed text-sharing app (Keep, Obsidian, AnkiDroid, Claude, Telegram, Termux, etc.) and pin it straight to the bar with its native app icon—firing `ACTION_SEND` directly to that app in one tap.
+- **Custom Search Portals & URI Schemes:** Add any `{text}` web URL or custom Android URI scheme (e.g. `spotify:search:{text}`, `geo:0,0?q={text}`, `obsidian://new?content={text}`), organize into folders, and pin favorites to the top bar.
 - **Bar Ordering & Visibility:** Reorder bar slots, hide tools you don't use, and mute specific apps per-package.
 - **JSON Backup & Restore:** Export and restore your entire configuration and custom rules anytime.
 

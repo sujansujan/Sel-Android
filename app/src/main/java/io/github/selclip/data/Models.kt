@@ -20,7 +20,8 @@ data class PopAction(
     val accent: Boolean = false,
     val payload: String? = null,
     val customTool: ToolSpec? = null,
-    val faviconUrl: String? = null
+    val faviconUrl: String? = null,
+    val appPackage: String? = null
 )
 
 data class CustomRuleEntry(
@@ -206,6 +207,7 @@ object BuiltInRegistry {
         ToolSpec("youtube_folder", "YT", "YouTube"),
         ToolSpec("define", "DEF", "Define Word"),
         ToolSpec("translate", "TR", "Translate"),
+        ToolSpec("append_md", "MD+", "Append to .md"),
         ToolSpec("markdown_folder", "MD", "Markdown"),
         ToolSpec("regex_pipe", "s/", "Regex / Pipe"),
         ToolSpec("qr", "QR", "QR Code"),

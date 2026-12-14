@@ -1,18 +1,24 @@
 package io.github.selclip.ui
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import io.github.selclip.SelAccessibilityService
 import io.github.selclip.core.ContextActionResolver
+import io.github.selclip.core.TextTransforms
 import io.github.selclip.data.BuiltInRegistry
 import io.github.selclip.data.FaviconRepository
 import io.github.selclip.data.PopAction
@@ -72,8 +78,23 @@ class ActionsTab(private val activity: Activity) {
             defaultSearchContainer = UiKit.card(activity, padH = 10, padV = 10)
             addView(defaultSearchContainer)
 
-            // 3. Custom Web Search & Presets
-            addView(UiKit.sectionTitle(activity, "Custom Search Portals"))
+            // 3. Direct-to-App Actions + Custom Search & URI Portals
+            addView(UiKit.sectionTitle(activity, "Direct-to-App & Custom Portals"))
+            addView(
+                UiKit.text(
+                    activity,
+                    "Send highlighted text straight to an app (skipping Android's Share Sheet) or add web/URI links like spotify:search:{text}.",
+                    12.5f,
+                    p.fgMutedInt
+                ).apply { setPadding(dp(2), 0, dp(2), dp(8)) }
+            )
+            addView(
+                UiKit.fullButton(activity, "+ Add Direct-to-App Action (Skip Share Sheet)", p.accentSuccessInt, filled = true) {
+                    showDirectAppPicker()
+                }.apply {
+                    (layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(8)
+                }
+            )
             val presetRow1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
             val presetRow2 = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -96,8 +117,8 @@ class ActionsTab(private val activity: Activity) {
             addView(presetRow2)
 
             val addCard = UiKit.card(activity)
-            val nameIn = UiKit.inputField(activity, "Name (e.g. Kagi, Wiki)")
-            val urlIn = UiKit.inputField(activity, "https://kagi.com/search?q={text}").apply {
+            val nameIn = UiKit.inputField(activity, "Name (e.g. Kagi, Spotify, Maps)")
+            val urlIn = UiKit.inputField(activity, "https://kagi.com/search?q={text} or spotify:search:{text}").apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -105,27 +126,38 @@ class ActionsTab(private val activity: Activity) {
             }
             addCard.addView(nameIn)
             addCard.addView(urlIn)
-            addCard.addView(UiKit.fullButton(activity, "Add Search Portal", p.accentPrimaryInt, filled = true) {
+            addCard.addView(UiKit.fullButton(activity, "Add Portal / URI Action", p.accentPrimaryInt, filled = true) {
                 val name = nameIn.text.toString().trim().uppercase()
                 var url = urlIn.text.toString().trim()
                 if (name.isEmpty() || url.isEmpty()) {
-                    Toast.makeText(activity, "Enter both name and URL", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(activity, "Enter both name and URL/URI", Toast.LENGTH_SHORT).show()
                     return@fullButton
                 }
-                if (!url.startsWith("http://", true) && !url.startsWith("https://", true) && !url.startsWith("s/")) {
+                val isDirectApp = TextTransforms.extractAppPackageTarget(url) != null
+                val isCustomUri = TextTransforms.isLaunchableUriTarget(url)
+                if (!isDirectApp && !isCustomUri && !url.startsWith("s/")) {
                     url = "https://$url"
                 }
-                if ((url.startsWith("http://", true) || url.startsWith("https://", true)) && !url.contains("{text}")) {
+                val isHttp = url.startsWith("http://", true) || url.startsWith("https://", true)
+                if (isHttp && !url.contains("{text}")) {
                     url = if (url.contains("?")) "$url&q={text}" else "$url?q={text}"
                 }
-                val label = if (name.contains("/")) name else "SEARCH/$name"
+                val label = when {
+                    name.contains("/") -> name
+                    isHttp -> "SEARCH/$name"
+                    else -> name
+                }
                 val glyph = RulesRepository.inferShortCode("", label, url)
                 RulesRepository.appendRule(activity, glyph, label, url)
-                FaviconRepository.getOrFetch(activity, url) { refresh() }
+                if (isHttp) FaviconRepository.getOrFetch(activity, url) { refresh() }
                 nameIn.setText("")
                 urlIn.setText("")
                 refresh()
-                Toast.makeText(activity, "Added $name (fetching favicon…)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    activity,
+                    if (isHttp) "Added $name (fetching favicon…)" else "Added $name",
+                    Toast.LENGTH_SHORT
+                ).show()
             })
             addView(addCard)
 
@@ -342,12 +374,14 @@ class ActionsTab(private val activity: Activity) {
             idx += 2
         }
 
-        // 3. Custom Rules
+        // 3. Custom Rules (Direct-to-App, Search Portals, Custom URI Schemes)
         customListContainer.removeAllViews()
         val entries = RulesRepository.getEntries(activity)
-        val searchByTarget = PrefsStore.loadWebSearchTools(activity).associateBy { it.customTarget }
+        val pinnableByTarget = (PrefsStore.loadWebSearchTools(activity) +
+            RulesRepository.parseSnapshot(activity).topLevelCustomTools)
+            .associateBy { it.customTarget }
         if (entries.isEmpty()) {
-            customListContainer.addView(UiKit.text(activity, "No custom portals yet.", 12.5f, p.fgMutedInt))
+            customListContainer.addView(UiKit.text(activity, "No custom actions yet.", 12.5f, p.fgMutedInt))
         } else {
             entries.forEach { entry ->
                 val row = LinearLayout(activity).apply {
@@ -356,39 +390,55 @@ class ActionsTab(private val activity: Activity) {
                     minimumHeight = dp(44)
                     setPadding(dp(2), dp(4), dp(2), dp(4))
                 }
-                if (entry.target.startsWith("http://", true) || entry.target.startsWith("https://", true)) {
-                    val icon = ActionIconFactory.createFaviconOrBadge(
+                val appPkg = TextTransforms.extractAppPackageTarget(entry.target)
+                val rowIcon = when {
+                    appPkg != null -> ActionIconFactory.createForAppPackage(
                         context = activity,
-                        urlTemplate = entry.target,
-                        fallbackText = entry.glyph,
+                        packageName = appPkg,
+                        fallbackLabel = entry.glyph,
                         tintColor = p.fgMutedInt,
-                        sizePx = iconPx,
-                        onFaviconLoaded = { refresh() }
+                        sizePx = iconPx
                     )
-                    row.addView(ImageView(activity).apply {
-                        setImageDrawable(icon)
-                        scaleType = ImageView.ScaleType.FIT_CENTER
-                        layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply { marginEnd = dp(8) }
-                    })
+                    entry.target.startsWith("http://", true) || entry.target.startsWith("https://", true) -> {
+                        ActionIconFactory.createFaviconOrBadge(
+                            context = activity,
+                            urlTemplate = entry.target,
+                            fallbackText = entry.glyph,
+                            tintColor = p.fgMutedInt,
+                            sizePx = iconPx,
+                            onFaviconLoaded = { refresh() }
+                        )
+                    }
+                    else -> ActionIconFactory.createForAction(
+                        context = activity,
+                        action = PopAction("open_url", entry.glyph),
+                        tintColor = p.fgMutedInt,
+                        sizePx = iconPx
+                    )
                 }
+                row.addView(ImageView(activity).apply {
+                    setImageDrawable(rowIcon)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply { marginEnd = dp(8) }
+                })
                 row.addView(UiKit.text(activity, entry.rawLabel, 13f, p.fgPrimaryInt).apply {
                     isSingleLine = true
                     ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
-                val matchedEngine = searchByTarget[entry.target]
-                if (matchedEngine != null) {
-                    val pinned = PrefsStore.isToolPinned(activity, matchedEngine.id)
+                val matchedTool = pinnableByTarget[entry.target]
+                if (matchedTool != null) {
+                    val pinned = PrefsStore.isToolPinned(activity, matchedTool.id)
                     row.addView(UiKit.text(activity, if (pinned) "★" else "☆", 16f, if (pinned) p.accentPrimaryInt else p.fgMutedInt, bold = true).apply {
                         minWidth = dp(40)
                         minimumHeight = dp(40)
                         gravity = Gravity.CENTER
                         setOnClickListener {
-                            val nowPinned = PrefsStore.toggleToolPinned(activity, matchedEngine.id)
+                            val nowPinned = PrefsStore.toggleToolPinned(activity, matchedTool.id)
                             refresh()
                             Toast.makeText(
                                 activity,
-                                if (nowPinned) "Pinned ${matchedEngine.label} to bar" else "Unpinned ${matchedEngine.label}",
+                                if (nowPinned) "Pinned ${matchedTool.label} to bar" else "Unpinned ${matchedTool.label}",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -484,5 +534,133 @@ class ActionsTab(private val activity: Activity) {
             PrefsStore.attachDragHandle(handle, row, builtInListContainer) { refresh() }
             builtInListContainer.addView(row)
         }
+    }
+
+    private fun showDirectAppPicker() {
+        val p = UiKit.pal(activity)
+        val dp = { v: Int -> UiKit.dp(activity, v) }
+        val pm = activity.packageManager
+        val sendIntent = Intent(Intent.ACTION_SEND).apply { type = "text/plain" }
+        val apps = runCatching { pm.queryIntentActivities(sendIntent, 0) }.getOrNull().orEmpty()
+            .mapNotNull { info ->
+                val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == activity.packageName) return@mapNotNull null
+                val appLabel = runCatching {
+                    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().trim()
+                }.getOrElse {
+                    runCatching { info.loadLabel(pm).toString().trim() }.getOrDefault(pkg)
+                }
+                appLabel.ifEmpty { pkg } to pkg
+            }
+            .distinctBy { it.second }
+            .sortedBy { it.first.lowercase() }
+
+        val dialogRoot = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.bgPrimaryInt)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+        dialogRoot.addView(UiKit.text(activity, "Direct Send to App (Skip Share Sheet)", 15f, p.fgPrimaryInt, bold = true).apply {
+            setPadding(0, 0, 0, dp(4))
+        })
+        dialogRoot.addView(UiKit.text(activity, "Pick an app to add as a 1-tap action and pin to the bar.", 12f, p.fgMutedInt).apply {
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val filterBox = UiKit.inputField(activity, "Search apps (Keep, Obsidian, Telegram…)")
+        dialogRoot.addView(filterBox)
+
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (activity.resources.displayMetrics.heightPixels * 0.48f).toInt()
+            ).apply { topMargin = dp(8) }
+        }
+        val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        var dialog: AlertDialog? = null
+        val iconPx = dp(22)
+
+        fun renderList(q: String) {
+            list.removeAllViews()
+            val query = q.trim().lowercase()
+            val filtered = if (query.isEmpty()) apps else apps.filter {
+                it.first.lowercase().contains(query) || it.second.lowercase().contains(query)
+            }
+            if (filtered.isEmpty()) {
+                list.addView(UiKit.text(activity, "No matching text-share apps found.", 12.5f, p.fgMutedInt).apply {
+                    setPadding(dp(8), dp(10), dp(8), dp(10))
+                })
+                return
+            }
+            filtered.forEach { (appName, pkg) ->
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(46)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(p.bgSurfaceInt)
+                        setStroke(dp(1), p.dividerInt)
+                        cornerRadius = UiKit.dpF(activity, 8f)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(5) }
+                    setOnClickListener {
+                        val target = "${TextTransforms.APP_TARGET_PREFIX}$pkg"
+                        val cleanLabel = appName.replace("|", "").replace("/", " ").trim().take(16)
+                        val glyph = cleanLabel.filter { it.isLetterOrDigit() }.take(5).uppercase().ifEmpty { "APP" }
+                        val added = RulesRepository.appendRule(activity, glyph, cleanLabel, target)
+                        val tool = RulesRepository.parseSnapshot(activity).topLevelCustomTools
+                            .firstOrNull { it.customTarget.equals(target, ignoreCase = true) }
+                        if (tool != null && !PrefsStore.isToolPinned(activity, tool.id)) {
+                            PrefsStore.toggleToolPinned(activity, tool.id)
+                        }
+                        refresh()
+                        SelAccessibilityService.instance?.refreshThemeIfVisible()
+                        Toast.makeText(
+                            activity,
+                            if (added) "Added $appName (★ pinned to bar)" else "$appName already added",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        dialog?.dismiss()
+                    }
+                }
+                row.addView(ImageView(activity).apply {
+                    setImageDrawable(ActionIconFactory.createForAppPackage(activity, pkg, appName, p.fgMutedInt, iconPx))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(iconPx, iconPx).apply { marginEnd = dp(10) }
+                })
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(UiKit.text(activity, appName, 13.5f, p.fgPrimaryInt, bold = true).apply {
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                col.addView(UiKit.text(activity, pkg, 11f, p.fgMutedInt).apply {
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                row.addView(col)
+                list.addView(row)
+            }
+        }
+
+        filterBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = renderList(s?.toString().orEmpty())
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        renderList("")
+        scroll.addView(list)
+        dialogRoot.addView(scroll)
+        dialogRoot.addView(UiKit.fullButton(activity, "Cancel", p.fgMutedInt) { dialog?.dismiss() })
+
+        dialog = AlertDialog.Builder(activity).setView(dialogRoot).create()
+        dialog.show()
     }
 }

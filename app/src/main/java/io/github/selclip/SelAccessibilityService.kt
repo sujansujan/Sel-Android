@@ -989,10 +989,12 @@ class SelAccessibilityService : AccessibilityService() {
             pinnedTools = pinnedTools,
             searchLabel = searchLabel,
             defaultSearchUrl = defaultEngine.customTarget,
-            barOrder = barOrder
+            barOrder = barOrder,
+            writingModeEnabled = PrefsStore.isWritingModeBarEnabled(this)
         )
 
         val pal = PrefsStore.resolvePalette(this)
+        val effectivePkg = visible.sourcePackage.ifEmpty { activePackage }
 
         overlayController.showOrUpdate(
             anchorTarget = anchorTarget,
@@ -1002,8 +1004,8 @@ class SelAccessibilityService : AccessibilityService() {
             isStandalone = visible.isStandalone,
             iconsOnly = iconsOnly,
             actions = barActions,
-            onActionClick = { act -> actionExecutor.executePopAction(act, visible.text, currentNode) },
-            onActionLongClick = { act -> actionExecutor.executePopActionLongPress(act, visible.text, currentNode) },
+            onActionClick = { act -> actionExecutor.executePopAction(act, visible.text, currentNode, effectivePkg) },
+            onActionLongClick = { act -> actionExecutor.executePopActionLongPress(act, visible.text, currentNode, effectivePkg) },
             onToggleMore = { dispatch(PopupEvent.ToggleMore(now())) },
             renderDrawer = { drawerContainer ->
                 DrawerRenderer.render(
@@ -1011,7 +1013,7 @@ class SelAccessibilityService : AccessibilityService() {
                     container = drawerContainer,
                     mode = visible.mode,
                     selectedText = visible.text,
-                    activePackage = visible.sourcePackage.ifEmpty { activePackage },
+                    activePackage = effectivePkg,
                     pal = pal,
                     executor = actionExecutor,
                     cb = object : DrawerRenderer.Callbacks {
@@ -1022,7 +1024,7 @@ class SelAccessibilityService : AccessibilityService() {
                             if (st is PopupState.Visible) renderVisibleState(st, isNewSession = false, preCapturedSnap = null)
                         }
                         override fun onRelayout() = overlayController.relayout()
-                        override fun onExecuteTool(tool: ToolSpec) = actionExecutor.executeToolSpec(tool, visible.text, currentNode)
+                        override fun onExecuteTool(tool: ToolSpec) = actionExecutor.executeToolSpec(tool, visible.text, currentNode, effectivePkg)
                         override fun onApplyResult(newText: String) = actionExecutor.applyResult(newText, currentNode)
                         override fun onCopyPlain(text: String, toastMsg: String?) = actionExecutor.copyPlain(text, toastMsg)
                         override fun onOpenUrl(url: String) = actionExecutor.openUrl(url)

@@ -1,6 +1,7 @@
 package io.github.selclip.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -113,5 +114,41 @@ class TextTransformsTest {
         assertEquals("7392", TextTransforms.extractOtpCode("Use OTP 7392 to confirm your sign-in"))
         assertNull(TextTransforms.extractOtpCode("Please confirm your 2026 meeting"))
         assertNull(TextTransforms.extractOtpCode("Call me at 482910 later"))
+    }
+
+    @Test
+    fun directAppAndCustomUriTargets_parseAndClassifyCleanly() {
+        assertEquals("com.google.android.keep", TextTransforms.extractAppPackageTarget("app://com.google.android.keep"))
+        assertEquals("md.obsidian", TextTransforms.extractAppPackageTarget("APP://md.obsidian/"))
+        assertNull(TextTransforms.extractAppPackageTarget("https://example.com"))
+
+        assertTrue(TextTransforms.isLaunchableUriTarget("https://kagi.com/search?q={text}"))
+        assertTrue(TextTransforms.isLaunchableUriTarget("spotify:search:{text}"))
+        assertTrue(TextTransforms.isLaunchableUriTarget("geo:0,0?q={text}"))
+        assertTrue(TextTransforms.isLaunchableUriTarget("obsidian://new?content={text}"))
+        assertFalse(TextTransforms.isLaunchableUriTarget("app://com.google.android.keep"))
+        assertFalse(TextTransforms.isLaunchableUriTarget("s/foo/bar/g"))
+        assertFalse(TextTransforms.isLaunchableUriTarget("**{text}**"))
+
+        assertEquals(
+            "spotify:search:hello%20world",
+            TextTransforms.buildLaunchUri("spotify:search:{text}", "hello%20world", "hello world")
+        )
+    }
+
+    @Test
+    fun formatMarkdownAppendEntry_formatsSingleAndMultiLineCleanly() {
+        assertEquals(
+            "- \"Great quote\" — *Chrome* (Dec 14, 21:25)\n",
+            TextTransforms.formatMarkdownAppendEntry("  Great quote  ", "Chrome", "Dec 14, 21:25")
+        )
+        assertEquals(
+            "- Line one\n  Line two — *Firefox* (Dec 14, 21:25)\n",
+            TextTransforms.formatMarkdownAppendEntry("Line one\r\nLine two", "Firefox", "Dec 14, 21:25")
+        )
+        assertEquals(
+            "- \"Plain note\"\n",
+            TextTransforms.formatMarkdownAppendEntry("Plain note", "", "")
+        )
     }
 }

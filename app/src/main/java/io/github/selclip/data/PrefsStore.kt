@@ -29,6 +29,9 @@ object PrefsStore {
     private const val KEY_SERVICE_PAUSED = "service_paused"
     private const val KEY_TRANSLATE_LANG = "translate_target_lang"
     private const val KEY_HOME_CURRENCY = "home_currency_code"
+    private const val KEY_WRITING_MODE_BAR = "smart_writing_bar"
+    private const val KEY_APPEND_MD_URI = "append_md_uri"
+    private const val KEY_APPEND_MD_NAME = "append_md_name"
     private const val PREFIX_COUNT = "use_count_"
     private const val PREFIX_HIDDEN = "hidden_"
 
@@ -65,6 +68,15 @@ object PrefsStore {
     @Volatile
     private var cachedHomeCurrency: String? = null
 
+    @Volatile
+    private var cachedWritingModeBar: Boolean? = null
+
+    @Volatile
+    private var cachedAppendMdUri: String? = null
+
+    @Volatile
+    private var cachedAppendMdName: String? = null
+
     fun invalidatePaletteCache() {
         cachedPaletteKey = Long.MIN_VALUE
         cachedPalette = null
@@ -88,6 +100,9 @@ object PrefsStore {
         cachedServicePaused = null
         cachedTranslateLang = null
         cachedHomeCurrency = null
+        cachedWritingModeBar = null
+        cachedAppendMdUri = null
+        cachedAppendMdName = null
     }
 
     private fun prefs(context: Context): SharedPreferences =
@@ -184,6 +199,46 @@ object PrefsStore {
         val clean = currencyCode.trim().uppercase().ifEmpty { "NPR" }
         cachedHomeCurrency = clean
         prefs(context).edit().putString(KEY_HOME_CURRENCY, clean).apply()
+    }
+
+    // --- Smart Writing Mode Bar (Editable vs Reading Context Morphing) ---
+
+    fun isWritingModeBarEnabled(context: Context): Boolean =
+        cachedWritingModeBar ?: prefs(context).getBoolean(KEY_WRITING_MODE_BAR, true).also { cachedWritingModeBar = it }
+
+    fun setWritingModeBarEnabled(context: Context, enabled: Boolean) {
+        cachedWritingModeBar = enabled
+        prefs(context).edit().putBoolean(KEY_WRITING_MODE_BAR, enabled).apply()
+    }
+
+    // --- Silent Local Markdown Append Target (SAF Persisted Content URI) ---
+
+    fun getAppendMarkdownUri(context: Context): String? =
+        (cachedAppendMdUri ?: (prefs(context).getString(KEY_APPEND_MD_URI, "") ?: "").also { cachedAppendMdUri = it })
+            .takeIf { it.isNotBlank() }
+
+    fun getAppendMarkdownName(context: Context): String =
+        (cachedAppendMdName ?: (prefs(context).getString(KEY_APPEND_MD_NAME, "") ?: "").also { cachedAppendMdName = it })
+            .ifBlank { "Inbox.md" }
+
+    fun setAppendMarkdownTarget(context: Context, uriStr: String, displayName: String) {
+        val cleanUri = uriStr.trim()
+        val cleanName = displayName.trim().ifEmpty { "Inbox.md" }
+        cachedAppendMdUri = cleanUri
+        cachedAppendMdName = cleanName
+        prefs(context).edit()
+            .putString(KEY_APPEND_MD_URI, cleanUri)
+            .putString(KEY_APPEND_MD_NAME, cleanName)
+            .apply()
+    }
+
+    fun clearAppendMarkdownTarget(context: Context) {
+        cachedAppendMdUri = ""
+        cachedAppendMdName = ""
+        prefs(context).edit()
+            .remove(KEY_APPEND_MD_URI)
+            .remove(KEY_APPEND_MD_NAME)
+            .apply()
     }
 
     // --- Default Search Engine ---
@@ -386,10 +441,11 @@ object PrefsStore {
     fun exportBackupJson(context: Context): String {
         val p = prefs(context)
         val root = JSONObject().apply {
-            put("version", 7)
+            put("version", 8)
             put("follow_system_theme", p.getBoolean(KEY_FOLLOW_SYSTEM_THEME, true))
             put("dark_theme_manual", p.getBoolean(KEY_DARK_THEME_MANUAL, true))
             put("icons_only_mode", isIconsOnlyMode(context))
+            put("smart_writing_bar", isWritingModeBarEnabled(context))
             put("translate_target_lang", getTranslateTargetLang(context))
             put("home_currency_code", getHomeCurrency(context))
             put("default_search_engine_id", getDefaultSearchEngineId(context))
@@ -416,6 +472,9 @@ object PrefsStore {
         }
         if (root.has("icons_only_mode")) {
             editor.putBoolean(KEY_ICONS_ONLY, root.optBoolean("icons_only_mode", false))
+        }
+        if (root.has("smart_writing_bar")) {
+            editor.putBoolean(KEY_WRITING_MODE_BAR, root.optBoolean("smart_writing_bar", true))
         }
         if (root.has("translate_target_lang")) {
             editor.putString(KEY_TRANSLATE_LANG, root.optString("translate_target_lang", "en"))

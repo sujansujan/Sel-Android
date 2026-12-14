@@ -93,6 +93,62 @@ object TextTransforms {
     private val otpCandidateRegex = Regex("(?<!\\d)(\\d{3}[-\\s]\\d{3}|\\d{4,8})(?!\\d)")
     private val timestampRegex = Regex("^\\d{10}(\\d{3})?$")
     private val base64CharsRegex = Regex("^[A-Za-z0-9+/]+={0,2}$")
+    private val customUriSchemeRegex = Regex("^[a-zA-Z][a-zA-Z0-9+.-]{1,23}:\\S+")
+
+    const val APP_TARGET_PREFIX = "app://"
+
+    fun extractAppPackageTarget(target: String?): String? {
+        val t = target?.trim() ?: return null
+        if (!t.startsWith(APP_TARGET_PREFIX, ignoreCase = true)) return null
+        return t.substring(APP_TARGET_PREFIX.length).trim().substringBefore('/').takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Returns true for `http://`, `https://`, and custom Android URI schemes such as
+     * `spotify:search:{text}`, `geo:0,0?q={text}`, `obsidian://new?content={text}`, etc.
+     * Excludes regex pipes (`s/.../.../`) and direct app targets (`app://...`).
+     */
+    fun isLaunchableUriTarget(target: String?): Boolean {
+        val t = target?.trim() ?: return false
+        if (t.isEmpty() || t.startsWith("s/") || t.startsWith(APP_TARGET_PREFIX, ignoreCase = true)) return false
+        return customUriSchemeRegex.matches(t)
+    }
+
+    fun buildLaunchUri(targetTemplate: String, encodedText: String, rawTrimmedText: String): String =
+        targetTemplate.trim()
+            .replace("{text}", encodedText)
+            .replace("{raw}", rawTrimmedText)
+
+    /**
+     * Formats a highlighted snippet as a clean Markdown bullet entry for silent local `.md` append.
+     */
+    fun formatMarkdownAppendEntry(
+        selectedText: String,
+        sourceAppName: String = "",
+        timestampLabel: String = ""
+    ): String {
+        val normalized = selectedText.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (normalized.isEmpty()) return ""
+        val metaParts = buildList {
+            val app = sourceAppName.trim()
+            if (app.isNotEmpty()) add("*$app*")
+            val ts = timestampLabel.trim()
+            if (ts.isNotEmpty()) add("($ts)")
+        }
+        val suffix = if (metaParts.isNotEmpty()) " — ${metaParts.joinToString(" ")}" else ""
+        val lines = normalized.lines().map { it.trimEnd() }
+        return if (lines.size <= 1) {
+            "- \"$normalized\"$suffix\n"
+        } else {
+            buildString {
+                append("- ").append(lines.first()).append('\n')
+                for (i in 1 until lines.lastIndex) {
+                    append("  ").append(lines[i]).append('\n')
+                }
+                append("  ").append(lines.last()).append(suffix).append('\n')
+            }
+        }
+    }
 
     fun countWords(text: String): Int {
         var count = 0

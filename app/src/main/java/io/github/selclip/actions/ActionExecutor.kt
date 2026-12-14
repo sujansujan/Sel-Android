@@ -6,13 +6,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import io.github.selclip.MainActivity
 import io.github.selclip.core.PopupMode
 import io.github.selclip.core.TextTransforms
 import io.github.selclip.data.PopAction
 import io.github.selclip.data.PrefsStore
 import io.github.selclip.data.ToolSpec
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Executes popup actions cleanly and manages lazy handlers (network, TTS) + editable Undo state.
@@ -27,6 +34,12 @@ class ActionExecutor(
 
     val networkClient = LazyNetworkClient()
     private val ttsSpeaker = LazyTtsSpeaker(context)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "sel-md-io").apply { isDaemon = true }
+        }
+    }
 
     private var undoOriginalText: String? = null
     private var undoNode: AccessibilityNodeInfo? = null
@@ -47,10 +60,15 @@ class ActionExecutor(
         clearUndo()
     }
 
-    fun executePopAction(act: PopAction, selectedText: String, editableNode: AccessibilityNodeInfo?) {
+    fun executePopAction(
+        act: PopAction,
+        selectedText: String,
+        editableNode: AccessibilityNodeInfo?,
+        sourcePackage: String = ""
+    ) {
         if (act.customTool != null) {
             PrefsStore.recordUse(context, act.customTool.id)
-            executeToolSpec(act.customTool, selectedText, editableNode)
+            executeToolSpec(act.customTool, selectedText, editableNode, sourcePackage)
             return
         }
 
@@ -135,6 +153,14 @@ class ActionExecutor(
                 PrefsStore.recordUse(context, "translate")
                 onSwitchMode(PopupMode.Translate)
             }
+            "append_md" -> {
+                PrefsStore.recordUse(context, "append_md")
+                appendToMarkdownFile(selectedText, sourcePackage)
+            }
+            "markdown_folder" -> {
+                PrefsStore.recordUse(context, "markdown_folder")
+                onSwitchMode(PopupMode.Markdown)
+            }
             "web_search_folder" -> onSwitchMode(PopupMode.WebSearch)
             "youtube_folder" -> onSwitchMode(PopupMode.YouTube)
             "qr" -> {
@@ -157,15 +183,25 @@ class ActionExecutor(
         }
     }
 
-    fun executePopActionLongPress(act: PopAction, selectedText: String, editableNode: AccessibilityNodeInfo?) {
+    fun executePopActionLongPress(
+        act: PopAction,
+        selectedText: String,
+        editableNode: AccessibilityNodeInfo?,
+        sourcePackage: String = ""
+    ) {
         when (act.id) {
             "default_search", "web_search_folder" -> onSwitchMode(PopupMode.WebSearch)
             "youtube_direct", "youtube_folder" -> onSwitchMode(PopupMode.YouTube)
-            else -> executePopAction(act, selectedText, editableNode)
+            else -> executePopAction(act, selectedText, editableNode, sourcePackage)
         }
     }
 
-    fun executeToolSpec(tool: ToolSpec, selectedText: String, editableNode: AccessibilityNodeInfo?) {
+    fun executeToolSpec(
+        tool: ToolSpec,
+        selectedText: String,
+        editableNode: AccessibilityNodeInfo?,
+        sourcePackage: String = ""
+    ) {
         val trimmed = selectedText.trim()
         val encoded = Uri.encode(trimmed)
 
@@ -175,10 +211,11 @@ class ActionExecutor(
         }
         if (tool.customTarget != null) {
             val target = tool.customTarget.trim()
-            if (target.startsWith("http://", true) || target.startsWith("https://", true)) {
-                openUrl(target.replace("{text}", encoded))
-            } else {
-                applyResult(TextTransforms.executeCustomTargetTransform(target, selectedText), editableNode)
+            val directAppPkg = TextTransforms.extractAppPackageTarget(target)
+            when {
+                directAppPkg != null -> sendDirectToApp(directAppPkg, selectedText)
+                TextTransforms.isLaunchableUriTarget(target) -> openUrl(TextTransforms.buildLaunchUri(target, encoded, trimmed))
+                else -> applyResult(TextTransforms.executeCustomTargetTransform(target, selectedText), editableNode)
             }
             return
         }
@@ -190,6 +227,7 @@ class ActionExecutor(
             "regex_pipe" -> onSwitchMode(PopupMode.RegexPipe)
             "define" -> onSwitchMode(PopupMode.Define)
             "translate" -> onSwitchMode(PopupMode.Translate)
+            "append_md" -> appendToMarkdownFile(selectedText, sourcePackage)
             "qr" -> onSwitchMode(PopupMode.QrCode)
             "magnet" -> onSwitchMode(PopupMode.Magnet)
             "extract" -> onSwitchMode(PopupMode.Extract)
@@ -268,6 +306,78 @@ class ActionExecutor(
             Toast.makeText(context, "No share target available", Toast.LENGTH_SHORT).show()
         }
         onDismiss()
+    }
+
+    /**
+     * Fires `ACTION_SEND` directly to a specific installed package (Obsidian, Keep, AnkiDroid,
+     * Claude, Telegram, Termux, etc.) — completely skipping Android's Share Sheet!
+     */
+    fun sendDirectToApp(targetPackage: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            onDismiss()
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, clean)
+            setPackage(targetPackage)
+        }
+        if (!launchIntent(send)) {
+            val label = resolveAppName(targetPackage).ifEmpty { targetPackage }
+            Toast.makeText(context, "Couldn't open $label", Toast.LENGTH_SHORT).show()
+        }
+        onDismiss()
+    }
+
+    /**
+     * Silently appends the highlighted text as a formatted Markdown bullet to the user's chosen
+     * SAF `.md` / `.txt` file in ~5ms on a background thread — ZERO app-switching, ZERO clipboard!
+     */
+    fun appendToMarkdownFile(selectedText: String, sourcePackage: String) {
+        val clean = selectedText.trim()
+        if (clean.isEmpty()) {
+            onDismiss()
+            return
+        }
+        val uriStr = PrefsStore.getAppendMarkdownUri(context)
+        if (uriStr.isNullOrBlank()) {
+            Toast.makeText(context, "Pick a .md file in Sel → Settings first", Toast.LENGTH_LONG).show()
+            launchIntent(Intent(context, MainActivity::class.java))
+            onDismiss()
+            return
+        }
+        val fileName = PrefsStore.getAppendMarkdownName(context)
+        val appLabel = resolveAppName(sourcePackage)
+        val ts = SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date())
+        val entry = TextTransforms.formatMarkdownAppendEntry(clean, appLabel, ts)
+        onDismiss()
+
+        ioExecutor.execute {
+            val ok = runCatching {
+                val uri = Uri.parse(uriStr)
+                val out = context.contentResolver.openOutputStream(uri, "wa")
+                    ?: return@runCatching false
+                out.use { stream ->
+                    stream.write(entry.toByteArray(Charsets.UTF_8))
+                    stream.flush()
+                }
+                true
+            }.getOrDefault(false)
+
+            mainHandler.post {
+                val msg = if (ok) "✓ Saved to $fileName" else "Couldn't write $fileName — re-pick in Settings"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun resolveAppName(pkg: String): String {
+        if (pkg.isBlank() || pkg == context.packageName) return ""
+        return runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().trim()
+        }.getOrDefault("")
     }
 
     private fun performUndo() {

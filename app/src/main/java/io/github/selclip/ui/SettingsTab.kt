@@ -25,9 +25,12 @@ class SettingsTab(
     private val activity: Activity,
     private val onRebuildUi: () -> Unit,
     private val onExportJson: () -> Unit,
-    private val onImportJson: () -> Unit
+    private val onImportJson: () -> Unit,
+    private val onPickMarkdownFile: () -> Unit,
+    private val onCreateMarkdownFile: () -> Unit
 ) {
 
+    private lateinit var appendMdStatusContainer: LinearLayout
     private lateinit var mutedAppsContainer: LinearLayout
 
     fun buildView(): View {
@@ -35,6 +38,7 @@ class SettingsTab(
         val dp = { v: Int -> UiKit.dp(activity, v) }
         val themeMode = PrefsStore.getThemeMode(activity)
         val iconsOnly = PrefsStore.isIconsOnlyMode(activity)
+        val writingBarOn = PrefsStore.isWritingModeBarEnabled(activity)
 
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -61,6 +65,49 @@ class SettingsTab(
                 onRebuildUi()
             })
             addView(styleRow)
+
+            // 1.5 Smart Writing Mode Bar (Editable vs Reading Context Morphing)
+            addView(UiKit.sectionTitle(activity, "Smart Writing Bar"))
+            addView(
+                UiKit.text(
+                    activity,
+                    "Inside editable text fields, swaps Reading/Search tools for Case, Tidy, Markdown, and Undo.",
+                    12.5f,
+                    p.fgMutedInt
+                ).apply { setPadding(dp(2), 0, dp(2), dp(8)) }
+            )
+            val writeRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            writeRow.addView(UiKit.equalPill(activity, "Writing Mode On", p.accentPrimaryInt, selected = writingBarOn) {
+                PrefsStore.setWritingModeBarEnabled(activity, true)
+                SelAccessibilityService.instance?.refreshThemeIfVisible()
+                onRebuildUi()
+            })
+            writeRow.addView(UiKit.equalPill(activity, "Same Bar Everywhere", p.accentPrimaryInt, selected = !writingBarOn) {
+                PrefsStore.setWritingModeBarEnabled(activity, false)
+                SelAccessibilityService.instance?.refreshThemeIfVisible()
+                onRebuildUi()
+            })
+            addView(writeRow)
+
+            // 1.6 Silent Local Markdown Append (.md / .txt via SAF)
+            addView(UiKit.sectionTitle(activity, "Silent Markdown Append (.md)"))
+            addView(
+                UiKit.text(
+                    activity,
+                    "Pick any local .md or .txt file (e.g. Obsidian Inbox.md). Tap Append on a highlight to save silently without leaving the app.",
+                    12.5f,
+                    p.fgMutedInt
+                ).apply { setPadding(dp(2), 0, dp(2), dp(8)) }
+            )
+            appendMdStatusContainer = UiKit.card(activity, padH = 12, padV = 10)
+            addView(appendMdStatusContainer)
+            val mdBtnRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6), 0, 0)
+            }
+            mdBtnRow.addView(UiKit.equalPill(activity, "Pick .md File", p.accentPrimaryInt) { onPickMarkdownFile() })
+            mdBtnRow.addView(UiKit.equalPill(activity, "New Sel-Inbox.md", p.accentInfoInt) { onCreateMarkdownFile() })
+            addView(mdBtnRow)
 
             // 2. Theme (Auto follows Android 12+ Material You dynamic colors)
             addView(UiKit.sectionTitle(activity, "Appearance"))
@@ -157,7 +204,44 @@ class SettingsTab(
     }
 
     fun refresh() {
+        if (::appendMdStatusContainer.isInitialized) refreshAppendMarkdownStatus()
         if (::mutedAppsContainer.isInitialized) refreshMutedApps()
+    }
+
+    private fun refreshAppendMarkdownStatus() {
+        val p = UiKit.pal(activity)
+        val dp = { v: Int -> UiKit.dp(activity, v) }
+        appendMdStatusContainer.removeAllViews()
+        val uriStr = PrefsStore.getAppendMarkdownUri(activity)
+        if (uriStr.isNullOrBlank()) {
+            appendMdStatusContainer.addView(UiKit.text(activity, "No Markdown file connected yet.", 12.5f, p.fgMutedInt))
+            return
+        }
+        val name = PrefsStore.getAppendMarkdownName(activity)
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val col = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(UiKit.text(activity, "●  $name", 13.5f, p.accentSuccessInt, bold = true).apply {
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        col.addView(UiKit.text(activity, "Ready for 1-tap silent append (zero app-switching)", 11.5f, p.fgMutedInt))
+        row.addView(col)
+        row.addView(UiKit.text(activity, "×", 17f, p.dangerInt, bold = true).apply {
+            minWidth = dp(38)
+            minimumHeight = dp(38)
+            gravity = Gravity.CENTER
+            setOnClickListener {
+                PrefsStore.clearAppendMarkdownTarget(activity)
+                refreshAppendMarkdownStatus()
+            }
+        })
+        appendMdStatusContainer.addView(row)
     }
 
     private fun refreshMutedApps() {

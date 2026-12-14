@@ -138,4 +138,57 @@ class ContextActionResolverTest {
             ids
         )
     }
+
+    @Test
+    fun writingModeBar_morphsToInPlaceEditingToolsAndHidesReadingClutter() {
+        val pinned = listOf(
+            ToolSpec("append_md", "MD+", "Append to .md"),
+            ToolSpec("custom_keep", "KEEP", "Keep", customTarget = "app://com.google.android.keep"),
+            ToolSpec("regex_pipe", "s/", "Regex / Pipe")
+        )
+        val editCtx = ContextActionResolver.analyze("hello   world", isEditable = true, hasUndo = true)
+        val writingActions = ContextActionResolver.resolveBarActions(
+            ctx = editCtx,
+            pinnedTools = pinned,
+            writingModeEnabled = true
+        )
+        val writingIds = writingActions.map { it.id }
+
+        assertEquals("undo", writingIds.first())
+        assertTrue("clean_text" in writingIds)
+        assertTrue("case" in writingIds)
+        assertTrue("markdown_folder" in writingIds)
+        assertTrue("regex_pipe" in writingIds)
+        assertFalse("default_search" in writingIds)
+        assertFalse("youtube_direct" in writingIds)
+        assertFalse("append_md" in writingIds)
+        assertFalse("custom_keep" in writingIds)
+
+        // When Writing Mode is disabled, keeps standard Reading Bar + Undo
+        val sameBarIds = ContextActionResolver.resolveBarActions(
+            ctx = editCtx,
+            pinnedTools = pinned,
+            writingModeEnabled = false
+        ).map { it.id }
+        assertEquals("undo", sameBarIds.first())
+        assertTrue("default_search" in sameBarIds)
+        assertTrue("append_md" in sameBarIds)
+    }
+
+    @Test
+    fun readingMode_populatesAppPackageForDirectAppToolAndShortLabelForAppend() {
+        val pinned = listOf(
+            ToolSpec("append_md", "MD+", "Append to .md"),
+            ToolSpec("custom_keep", "KEEP", "KEEP NOTES", customTarget = "app://com.google.android.keep")
+        )
+        val readCtx = ContextActionResolver.analyze("serendipity", isEditable = false)
+        val actions = ContextActionResolver.resolveBarActions(ctx = readCtx, pinnedTools = pinned)
+
+        val appendAct = actions.first { it.id == "append_md" }
+        assertEquals("Append", appendAct.label)
+
+        val keepAct = actions.first { it.id == "custom_keep" }
+        assertEquals("Keep", keepAct.label)
+        assertEquals("com.google.android.keep", keepAct.appPackage)
+    }
 }

@@ -11,19 +11,53 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import io.github.selclip.core.TextTransforms
 import io.github.selclip.data.FaviconRepository
 import io.github.selclip.data.PopAction
 import io.github.selclip.data.ToolSpec
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Generates razor-sharp dedicated Android vector drawables for EVERY built-in action/tool
  * (including a clear A/文 Translate glyph — no confusing globe!) plus cleanly rounded
- * auto-fetched site favicons for every search portal.
+ * auto-fetched site favicons for every search portal and cached launcher icons for Direct-to-App targets.
  */
 object ActionIconFactory {
 
+    private val appIconCache = ConcurrentHashMap<String, Bitmap>()
+
     private val boldMediumTypeface: Typeface by lazy {
         Typeface.create("sans-serif-medium", Typeface.BOLD)
+    }
+
+    fun createForAppPackage(
+        context: Context,
+        packageName: String,
+        fallbackLabel: String,
+        tintColor: Int,
+        sizePx: Int
+    ): Drawable {
+        val bmp = getOrLoadAppIcon(context, packageName, sizePx)
+        if (bmp != null && !bmp.isRecycled) {
+            return RoundedBitmapDrawable(bmp, sizePx)
+        }
+        return VectorGlyphDrawable("share_text", fallbackLabel.take(2).uppercase(), tintColor, sizePx)
+    }
+
+    private fun getOrLoadAppIcon(context: Context, pkg: String, sizePx: Int): Bitmap? {
+        if (pkg.isBlank()) return null
+        appIconCache[pkg]?.takeIf { !it.isRecycled }?.let { return it }
+        return runCatching {
+            val d = context.packageManager.getApplicationIcon(pkg)
+            val dim = sizePx.coerceIn(48, 96)
+            val bmp = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            d.setBounds(0, 0, dim, dim)
+            d.draw(c)
+            if (appIconCache.size > 48) appIconCache.clear()
+            appIconCache[pkg] = bmp
+            bmp
+        }.getOrNull()
     }
 
     fun createForAction(
@@ -33,6 +67,10 @@ object ActionIconFactory {
         sizePx: Int,
         onFaviconLoaded: (() -> Unit)? = null
     ): Drawable {
+        val appPkg = action.appPackage ?: TextTransforms.extractAppPackageTarget(action.customTool?.customTarget)
+        if (!appPkg.isNullOrBlank()) {
+            return createForAppPackage(context, appPkg, action.label, tintColor, sizePx)
+        }
         if (!action.faviconUrl.isNullOrBlank()) {
             val bmp = FaviconRepository.getOrFetch(context, action.faviconUrl) {
                 onFaviconLoaded?.invoke()
@@ -51,6 +89,10 @@ object ActionIconFactory {
         sizePx: Int,
         onFaviconLoaded: (() -> Unit)? = null
     ): Drawable {
+        val appPkg = TextTransforms.extractAppPackageTarget(tool.customTarget)
+        if (!appPkg.isNullOrBlank()) {
+            return createForAppPackage(context, appPkg, tool.glyph, tintColor, sizePx)
+        }
         val url = tool.customTarget?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
         if (url != null) {
             val bmp = FaviconRepository.getOrFetch(context, url) { onFaviconLoaded?.invoke() }
@@ -63,6 +105,7 @@ object ActionIconFactory {
             tool.id == "web_search_folder" -> "default_search"
             tool.id == "youtube_folder" -> "youtube_direct"
             tool.id.startsWith("yt_") -> "youtube_direct"
+            TextTransforms.isLaunchableUriTarget(tool.customTarget) -> "open_url"
             else -> tool.id
         }
         return VectorGlyphDrawable(iconKey, tool.glyph, tintColor, sizePx)
@@ -182,6 +225,16 @@ object ActionIconFactory {
                     canvas.drawCircle(cx, py(6f), r, fillPaint)
                     canvas.drawCircle(cx, py(12f), r, fillPaint)
                     canvas.drawCircle(cx, py(18f), r, fillPaint)
+                }
+
+                // Crisp document + plus glyph for Silent Append to Markdown
+                "append_md" -> {
+                    canvas.drawRoundRect(resetRect(px(4.5f), py(3.2f), px(17.5f), py(20.8f)), 2.2f * u, 2.2f * u, strokePaint)
+                    canvas.drawLine(px(7.8f), py(8f), px(14.2f), py(8f), strokePaint)
+                    canvas.drawLine(px(7.8f), py(11.8f), px(12.2f), py(11.8f), strokePaint)
+                    // Plus badge at bottom-right
+                    canvas.drawLine(px(16.8f), py(14.5f), px(16.8f), py(20.5f), strokePaint)
+                    canvas.drawLine(px(13.8f), py(17.5f), px(19.8f), py(17.5f), strokePaint)
                 }
 
                 "default_search", "web_search_folder" -> {
