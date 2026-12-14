@@ -106,7 +106,12 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(10))
         }
         topHeader.addView(UiKit.text(this, "Sel", 20f, p.fgPrimaryInt, bold = true))
-        topHeader.addView(UiKit.text(this, "  v5.1.0", 12.5f, p.fgMutedInt).apply {
+        val appVersion = runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull().orEmpty()
+        val versionLabel = if (appVersion.isNotEmpty()) "  v$appVersion" else ""
+        topHeader.addView(UiKit.text(this, versionLabel, 12.5f, p.fgMutedInt).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
 

@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.selclip"
         minSdk = 26
         targetSdk = 34
-        versionCode = 47
-        versionName = "5.3.0"
+        versionCode = 48
+        versionName = "5.3.1"
     }
 
     signingConfigs {
